@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.env
+.env.local
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+*.sqlite3
+*.log
+.DS_Store
+staticfiles/
+media/
+.idea/
+.vscode/
+.mypy_cache/
+.ruff_cache/
+celerybeat-schedule
+
+# uv artifacts (this project pins dependencies via requirements/*.txt)
+uv.lock
