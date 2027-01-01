@@ -1,83 +1,80 @@
-# SaaS Backend API — Self-Learning Guide
+# SaaS Backend API: A Self-Learning Guide
 
-A complete, prerequisite-aware course for understanding **this existing repository** from entry points to end-to-end runtime flows. It is documentation-only: every lesson teaches the code that is already on disk, with safe reading and trace exercises instead of rebuilding the app from scratch.
+**Start here. Read this page first.**
 
-> **Style note:** Follows the numbered progression, course map, checklist, and **Read → Do → Check → Line by line → If it didn't work → Quiz** lesson rhythm referenced by the `repo-self-learning-guide` skill, adapted completely to `saas-backend-api`.
+Welcome! If you know basic Python (variables, functions, dictionaries, classes, imports) and have never worked with a real backend web project before, this course is for you. By the end, you will understand how this repository actually works—from the moment an HTTP request arrives to the moment data is stored in PostgreSQL, queued in Redis/Celery, logged, tested, and packaged for production.
+
+This guide teaches **the code that exists in this repository**, not generic framework tutorials. Where documentation comments disagree with the real code, or where the code has a subtle bug or gap, this guide points it out calmly as a learning moment. It never modifies application files.
 
 ## What this project does
 
-`saas-backend-api` is a Django 5 + Django REST Framework 3.15 multi-tenant SaaS backend supporting:
+This repository (`saas-backend-api`) is a **SaaS Backend API** built with Python 3.12, Django 5, and Django REST Framework (DRF). It provides the server-side engine behind a subscription software product:
 
-- **Email-based user identity and RBAC** (`apps.users`: `User`, `UserRole`, `UserManager`).
-- **JWT + session tracking + hashed one-shot tokens** (`apps.authentication`: registration, email verification, password reset, refresh rotation, logout blacklist).
-- **Subscription tiers, usage quotas, and plan-aware throttling** (`apps.subscriptions`: `Plan`, `Subscription`, `UsageQuota`, `seed_plans`).
-- **Hashed API keys with prefix lookup and constant-time comparison** (`apps.api_keys`: `APIKey`, `APIKeyAuthentication`, OpenAPI extension).
-- **Append-only request audit log and daily rollups** (`apps.analytics`: `RequestLog`, `DailyUsage`, `RequestAnalyticsMiddleware`, `rollup_daily_usage`).
-- **Customer and staff dashboard endpoints** (`apps.dashboard`: user-scoped overview/charts/recent logs and staff-only system-wide endpoints).
-- **Background work and operations** (Celery 5 + `django-celery-beat` + `django-celery-results`, Mailhog email templates, Docker Compose dev/prod topologies, Nginx, Gunicorn, Sentry, GitHub Actions CI).
+- **Users & roles**: Accounts are identified by email address and UUID, with `customer`, `staff`, and `admin` roles (`apps/users/`).
+- **Authentication & sessions**: Users register, receive an email verification link, log in to get JWT tokens (short-lived access token + rotatable refresh token), track/revoke sessions, and reset forgotten passwords (`apps/authentication/`).
+- **Subscriptions & quotas**: Every user has at most one active subscription (`Free`, `Pro`, or `Enterprise`), backed by a database constraint, per-period request counters, feature flags, and a nightly expiry job (`apps/subscriptions/`).
+- **API keys**: Users can generate `sk_live_...` keys for programmatic access. Only a short prefix and a SHA-256 hash are stored; the full key is returned once (`apps/api_keys/`).
+- **Analytics & dashboard**: Middleware logs authenticated `/api/v1/` requests, a background job rolls them up into daily summaries, and dashboard endpoints serve per-user and staff-only system metrics (`apps/analytics/`, `apps/dashboard/`).
+- **Operations & tests**: Docker Compose bundles PostgreSQL, Redis, MailHog, Django, Celery worker/beat, and (in production) Gunicorn + Nginx. A pytest suite runs against PostgreSQL in GitHub Actions CI.
 
-For the full project overview and setup commands, see the root [README.md](../README.md).
+## How to use this guide
 
-## Reference docs
+1. **Read in order**, starting at Part 0. Each lesson builds on the concepts introduced before it.
+2. **Keep the repository read-only.** Do not edit app files during learning exercises. When an exercise asks you to try a snippet or change, use a separate scratch folder or an interactive shell.
+3. **Every lesson uses the same six sections:**
+   - **Read** — plain-English explanation, analogy (with where the analogy stops being true), and how the code fits in.
+   - **Do** — exact files to inspect, commands to run, or hand-worked tracing steps.
+   - **Check** — what to look for to confirm you understood or got the expected result.
+   - **Line by line** — real code excerpts (with exact line numbers) explained line by line, focusing on *why* each line exists.
+   - **If it didn't work** — common errors or misunderstandings and how to fix them.
+   - **Quiz** — short reasoning questions, with answers hidden at the bottom after the navigation links.
+4. **Look up unfamiliar terms** in [glossary.md](glossary.md). If a setup or runtime command fails, check [troubleshooting.md](troubleshooting.md).
+5. **Keep the big picture handy** with [appendices/repository-map.md](appendices/repository-map.md) (component map + doc-vs-code notes) and [appendices/end-to-end-walkthrough.md](appendices/end-to-end-walkthrough.md) (two real requests traced from start to finish).
 
-- [architecture-map.md](architecture-map.md) — module boundaries, dependency direction, and real runtime caveats.
-- [execution-flows.md](execution-flows.md) — verified end-to-end request and background-task traces.
-- [glossary.md](glossary.md) — project-specific terms and code identifiers.
-- [progress.md](progress.md) — compact study checklist tracking completed, current, and next lessons.
-- [open-questions.md](open-questions.md) — confirmed code-vs-doc mismatches and items marked `Needs verification`.
+## Verification & limitations note
 
-## Course map
+When this guide was generated:
 
-| Part | Module | Prerequisite | Lessons | What you will understand |
-|---|---|---|---|---|
-| 0 | [00-start-here](00-start-here/README.md) | None | 2 | How to study safely, folder layout, and runtime entry points |
-| 1 | [01-configuration-and-runtime](01-configuration-and-runtime/README.md) | Part 0 | 2 | Split settings, env vars, root URL routing, Docker startup |
-| 2 | [02-shared-foundation](02-shared-foundation/README.md) | Part 1 | 3 | Base models, crypto helpers, error/success envelopes, middleware, DRF defaults |
-| 3 | [03-identity-and-authentication](03-identity-and-authentication/README.md) | Part 2 | 3 | Custom `User`, RBAC, hashed tokens, JWT claims, sessions, logout |
-| 4 | [04-subscriptions-and-api-keys](04-subscriptions-and-api-keys/README.md) | Part 3 | 3 | Plans, partial unique constraints, quotas, middleware/throttle timing, API keys |
-| 5 | [05-analytics-and-dashboard](05-analytics-and-dashboard/README.md) | Part 4 | 2 | Post-response request logging, daily rollups, user vs. staff dashboards |
-| 6 | [06-async-jobs-and-operations](06-async-jobs-and-operations/README.md) | Part 5 | 2 | Celery tasks, HTML/text email templates, prod compose, Nginx, security baseline |
-| 7 | [07-testing-and-end-to-end-traces](07-testing-and-end-to-end-traces/README.md) | Part 6 | 2 | Pytest fixtures, factories, CI jobs, full end-to-end traces, debugging |
+- **Observed on this machine**: Python `3.12.10` is installed, and every code excerpt, file path, line number, and link was read directly from the repository and checked with the skill's verification scripts (`check_guide.py` and `validate_guide.py`).
+- **Not installed / not run locally**: `docker` is not installed, and project packages (`Django`, `djangorestframework`, `pytest`, `celery`, etc.) are not installed in the global Python environment. Following safety rules, no packages were installed, no services were started, and no migrations, seed commands, or tests were executed.
+- **What that means for you**: Whenever a lesson shows expected command output, HTTP responses, or test results, it is explicitly labeled as **predicted from the source code/tests** (not observed). Once you set up Docker or a virtual environment, you can run those commands yourself and compare!
 
-## Progress checklist
+## The map
 
-### Part 0 — Start here
-- [ ] [00.1 How to use this guide](00-start-here/00.1-how-to-use-this-guide.md)
-- [ ] [00.2 Project map and runtime entry points](00-start-here/00.2-project-map-and-entry-points.md)
+| Part | Folder | What you learn | Estimated time |
+| --- | --- | --- | --- |
+| Part 0 | [00-start-here](00-start-here/README.md) | How the guide works, local setup options, and the top-level project map | about 40 min |
+| Part 1 | [01-foundations](01-foundations/README.md) | HTTP APIs & JSON, Django/DRF & layered design, hashing, JWTs, Redis, and Celery | about 1 hr 15 min |
+| Part 2 | [02-config-and-runtime](02-config-and-runtime/README.md) | Entry points, split settings, root URL routing, OpenAPI docs, Docker, and startup scripts | about 1 hr 10 min |
+| Part 3 | [03-shared-foundation](03-shared-foundation/README.md) | `apps/common/`: base models, crypto helpers, validators, error envelopes, pagination, RBAC, throttling, middleware | about 1 hr 30 min |
+| Part 4 | [04-users-and-auth](04-users-and-auth/README.md) | `apps/users/` and `apps/authentication/`: custom User, email verification, JWT claims, password reset, sessions | about 2 hr 15 min |
+| Part 5 | [05-subscriptions-and-api-keys](05-subscriptions-and-api-keys/README.md) | `apps/subscriptions/` and `apps/api_keys/`: plans, partial unique constraints, quotas, feature gates, hashed API keys | about 2 hr 5 min |
+| Part 6 | [06-analytics-and-dashboard](06-analytics-and-dashboard/README.md) | `apps/analytics/` and `apps/dashboard/`: request logging, daily rollups, chart queries, user vs staff views | about 1 hr 20 min |
+| Part 7 | [07-async-ops-testing-and-capstone](07-async-ops-testing-and-capstone/README.md) | Celery email & nightly jobs, production Nginx/Gunicorn setup, pytest suite & CI, and capstone trace | about 2 hr 20 min |
 
-### Part 1 — Configuration and runtime
-- [ ] [01.1 Split settings and environment boundaries](01-configuration-and-runtime/01.1-settings-split-and-env.md)
-- [ ] [01.2 URL routing, Docker Compose, and container startup](01-configuration-and-runtime/01.2-urls-docker-and-startup.md)
+**Total estimated time:** about 12 hours 35 minutes (across 26 short, one-sitting lessons). Take it at your own pace—one or two lessons per day is plenty.
 
-### Part 2 — Shared foundation (`apps/common`)
-- [ ] [02.1 Abstract base models, validators, and crypto helpers](02-shared-foundation/02.1-base-models-and-crypto-helpers.md)
-- [ ] [02.2 Domain exceptions and JSON response envelopes](02-shared-foundation/02.2-exceptions-and-response-envelopes.md)
-- [ ] [02.3 Request middleware, pagination, permissions, and DRF defaults](02-shared-foundation/02.3-middleware-and-drf-defaults.md)
+## Reference pages
 
-### Part 3 — Identity and authentication (`apps/users`, `apps/authentication`)
-- [ ] [03.1 Custom User model, manager, RBAC, and profile endpoints](03-identity-and-authentication/03.1-custom-user-and-rbac.md)
-- [ ] [03.2 Registration, email verification, and password reset tokens](03-identity-and-authentication/03.2-registration-and-hashed-tokens.md)
-- [ ] [03.3 JWT claims, login sessions, refresh rotation, and logout](03-identity-and-authentication/03.3-jwt-login-refresh-and-sessions.md)
+- [Glossary (A–Z)](glossary.md) — plain-English definitions tagged with the lesson where each term first appears
+- [Troubleshooting](troubleshooting.md) — common setup, config, runtime, and testing errors
+- [Appendix A: Repository Map](appendices/repository-map.md) — architecture summary, component coverage table, external boundaries, and doc-vs-code mismatches
+- [Appendix B: End-to-End Walkthroughs](appendices/end-to-end-walkthrough.md) — complete traces of registration and dashboard API-key requests
 
-### Part 4 — Subscriptions and API keys (`apps/subscriptions`, `apps/api_keys`)
-- [ ] [04.1 Plans, subscriptions, partial unique constraint, and quotas](04-subscriptions-and-api-keys/04.1-plans-subscriptions-and-quotas.md)
-- [ ] [04.2 Subscription context middleware, feature gates, and throttling](04-subscriptions-and-api-keys/04.2-subscription-context-and-throttling.md)
-- [ ] [04.3 Hashed API keys, rotation, DRF auth class, and OpenAPI schema](04-subscriptions-and-api-keys/04.3-api-keys-and-drf-auth.md)
+## Your checklist
 
-### Part 5 — Analytics and dashboard (`apps/analytics`, `apps/dashboard`)
-- [ ] [05.1 Request audit middleware, `RequestLog`, and `DailyUsage` rollups](05-analytics-and-dashboard/05.1-request-logging-and-daily-rollups.md)
-- [ ] [05.2 User-scoped and staff-only dashboard endpoints](05-analytics-and-dashboard/05.2-user-and-staff-dashboard-endpoints.md)
+Copy this checklist into your notes to track your progress:
 
-### Part 6 — Async jobs and operations
-- [ ] [06.1 Celery tasks, beat scheduler, and email templates](06-async-jobs-and-operations/06.1-celery-tasks-and-email-templates.md)
-- [ ] [06.2 Production topology, Nginx, Gunicorn, Sentry, and secret scanning](06-async-jobs-and-operations/06.2-production-topology-and-security.md)
+- [ ] Part 0: Orientation and setup (`00-start-here`)
+- [ ] Part 1: Web, Django, and security foundations (`01-foundations`)
+- [ ] Part 2: Entry points, settings, routing, and Docker (`02-config-and-runtime`)
+- [ ] Part 3: Shared foundation in `apps/common/` (`03-shared-foundation`)
+- [ ] Part 4: Users and authentication (`04-users-and-auth`)
+- [ ] Part 5: Subscriptions and API keys (`05-subscriptions-and-api-keys`)
+- [ ] Part 6: Analytics and dashboard (`06-analytics-and-dashboard`)
+- [ ] Part 7: Async jobs, production, testing, and capstone (`07-async-ops-testing-and-capstone`)
+- [ ] Re-verify guide excerpts after reading (`python self-learning-guide/tools/check_guide.py --project .`)
 
-### Part 7 — Testing and end-to-end traces
-- [ ] [07.1 Pytest fixtures, factories, test settings, and CI pipeline](07-testing-and-end-to-end-traces/07.1-pytest-fixtures-and-ci-pipeline.md)
-- [ ] [07.2 End-to-end traces and debugging exercises](07-testing-and-end-to-end-traces/07.2-end-to-end-traces-and-debugging.md)
+## Next step
 
-## Rules for safe study
-
-- **Do not read `.env`** or paste real credentials anywhere. This guide references only `.env.example` and setting names.
-- **No app edits are required.** Every `Do` section is a read, trace, or predict exercise. Shell commands shown in lessons are clearly marked **Optional (not run by this guide)** and come strictly from `Makefile`, `README.md`, or `.github/workflows/ci.yml`.
-- Start at [00.1 How to use this guide](00-start-here/00.1-how-to-use-this-guide.md).
+**[Start Part 0 · Orientation and Setup →](00-start-here/README.md)**
