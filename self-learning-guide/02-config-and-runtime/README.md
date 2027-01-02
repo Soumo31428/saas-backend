@@ -1,15 +1,17 @@
-# Part 2 · Entry Points, Settings, Routing, and Docker
+# Part 2 · Entrypoints, Settings, Routing & Containers
 
-**Time:** about 1 hr 10 min · **Before this:** [Part 1 · Foundations](../01-foundations/README.md)
+**Time:** about 70 minutes · **Before this:** [Part 1 · Foundations](../01-foundations/README.md)
 
-This part reads the project's outer shell: how Django and Celery boot, why settings are split across four files, how root URLs dispatch traffic and generate OpenAPI docs, and how Docker Compose wires all six dev services together.
+Before diving into business features, you need to see how Python starts Django, how settings switch cleanly between development, production, and tests, how URLs connect all apps and OpenAPI docs, and how Docker runs the full six-service stack locally.
+
+## Lessons
 
 | # | Lesson | Focus |
-| --- | --- | --- |
-| 2.1 | [Entry Points and Split Settings](01-entrypoints-and-settings-split.md) | `config/__init__.py`, `wsgi.py`, `asgi.py`, and `config/settings/{base,development,production,test}.py` |
-| 2.2 | [Root URLs and OpenAPI Docs](02-root-urls-and-openapi.md) | `config/urls.py`, `/health/`, `/api/v1/`, Swagger UI, Redoc, `debug_toolbar` |
-| 2.3 | [Docker, Requirements, and Startup Scripts](03-docker-scripts-and-local-run.md) | `requirements/*.txt`, `Dockerfile`, `docker-compose.yml`, `scripts/entrypoint.sh`, `Makefile` |
+|---|---|---|
+| 2.1 | [Entrypoints and settings split](01-entrypoints-and-settings-split.md) | `manage.py`, `wsgi.py`, `asgi.py`, `celery.py`, `config/__init__.py`, `.env.example`, and `config/settings/*.py` |
+| 2.2 | [Root URLs and OpenAPI docs](02-root-urls-and-openapi.md) | `config/urls.py`, `/health/`, `/api/v1/`, Swagger/Redoc, `debug_toolbar`, and screenshots |
+| 2.3 | [Docker, scripts, Makefile, and local run](03-docker-scripts-and-local-run.md) | Multi-stage `Dockerfile`, `docker-compose.yml`, `scripts/entrypoint.sh`, `Makefile`, and `requirements/*.txt` |
 
 ---
 
-Back to [Guide Home](../README.md) · Previous: [Part 1](../01-foundations/README.md) · Next part: [Part 3 · Shared Foundation](../03-shared-foundation/README.md)
+**Previous part:** [Part 1 · Foundations](../01-foundations/README.md) · **Next part:** [Part 3 · Shared Foundation (`apps/common/`)](../03-common-building-blocks/README.md)

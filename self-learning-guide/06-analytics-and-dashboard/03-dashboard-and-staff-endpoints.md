@@ -1,50 +1,53 @@
 # 6.3 · Dashboard and Staff Endpoints
 
-**Time:** 25 min · **Before this:** [6.2 · Aggregation Selectors and Rollups](02-aggregation-selectors-and-rollups.md) · **Part:** [Part 6](README.md)
+**Time:** 30 minutes · **Before this:** [6.2 · Aggregation selectors and daily rollups](02-aggregation-selectors-and-rollups.md) · **Part:** [Part 6](README.md)
 
 **You will learn:**
-- Why `apps/dashboard/` has **no** models or services—only composition views and OpenAPI serializers
-- How `_parse_int_param` clamps query parameters safely against invalid or huge values
-- Why the three staff-only endpoints are separate URLs instead of a `?scope=all` flag (and note `README.md` omits them!)
+- How `apps/dashboard/` composes data from four other apps without owning any DB models.
+- All 8 dashboard routes: 5 customer-scoped + 3 undocumented staff-only `/system/` routes.
+- Why staff endpoints are separate URLs gated by `IsStaffOrAbove` rather than a `?scope=all` query parameter.
+- How `_parse_int_param()` safely clamps bad query params.
 
 ## Read
 
-`apps/dashboard/` is a pure *composition layer*: it pulls together data from `users`, `subscriptions`, `api_keys`, and `analytics` so a frontend dashboard can populate cards and charts cleanly.
+Think of `apps/dashboard/` as the **executive report folder**: it owns no filing cabinets (no `models.py`, no migrations), and simply gathers summaries from `users`, `subscriptions`, `api_keys`, and `analytics`.
 
-| Method & full path | Permission | Selector / data source | Clamped param |
-| --- | --- | --- | --- |
-| `GET /api/v1/dashboard/overview/` | `IsAuthenticated` | user + subscription + `usage_summary(user, 30)` + active key count | — |
-| `GET /api/v1/dashboard/usage/summary/` | `IsAuthenticated` | `usage_summary(user, days)` | `days`: 1–90 (default 30) |
-| `GET /api/v1/dashboard/usage/daily/` | `IsAuthenticated` | `daily_chart(user, days)` | `days`: 1–90 (default 30) |
-| `GET /api/v1/dashboard/usage/monthly/` | `IsAuthenticated` | `monthly_chart(user, months)` | `months`: 1–12 (default 6) |
-| `GET /api/v1/dashboard/requests/recent/` | `IsAuthenticated` | `recent_requests(user, limit)` | `limit`: 1–100 (default 20) |
-| `GET /api/v1/dashboard/system/overview/` | `IsStaffOrAbove` | `usage_summary(None, 30)` + all active keys + total users | — |
-| `GET /api/v1/dashboard/system/usage/daily/` | `IsStaffOrAbove` | `daily_chart(None, days)` | `days`: 1–90 (default 30) |
-| `GET /api/v1/dashboard/system/usage/monthly/` | `IsStaffOrAbove` | `monthly_chart(None, months)` | `months`: 1–12 (default 6) |
+### All 8 endpoints (`apps/dashboard/urls.py`)
 
-Look at the awesome design note inside `apps/dashboard/views.py:118-123`! Rather than adding a risky `?scope=all` query parameter to customer views (where forgetting one `if` check could leak every customer's metrics!), staff endpoints live at their own URLs gated directly by `permission_classes = [IsStaffOrAbove]`.
+| Method | Full URL | Permission | Selector / query | Query param (default, min–max) |
+|---|---|---|---|---|
+| `GET` | `/api/v1/dashboard/overview/` | `IsAuthenticated` | User + active sub + `usage_summary(user, 30)` + active API key count | — |
+| `GET` | `/api/v1/dashboard/usage/summary/` | `IsAuthenticated` | `usage_summary(user, days)` | `days` (30, 1–90) |
+| `GET` | `/api/v1/dashboard/usage/daily/` | `IsAuthenticated` | `daily_chart(user, days)` | `days` (30, 1–90) |
+| `GET` | `/api/v1/dashboard/usage/monthly/` | `IsAuthenticated` | `monthly_chart(user, months)` | `months` (6, 1–12) |
+| `GET` | `/api/v1/dashboard/requests/recent/` | `IsAuthenticated` | `recent_requests(user, limit)` | `limit` (20, 1–100) |
+| `GET` | `/api/v1/dashboard/system/overview/` | `IsStaffOrAbove` | `usage_summary(None, 30)` + all active keys + total users | — |
+| `GET` | `/api/v1/dashboard/system/usage/daily/` | `IsStaffOrAbove` | `daily_chart(None, days)` | `days` (30, 1–90) |
+| `GET` | `/api/v1/dashboard/system/usage/monthly/` | `IsStaffOrAbove` | `monthly_chart(None, months)` | `months` (6, 1–12) |
 
-*(Doc-vs-code note: `README.md`'s API tour lists only the 5 user-scoped dashboard endpoints and omits the 3 `/dashboard/system/...` endpoints!)*
+*(Reminder: the last three `/system/` endpoints are **not** listed in `README.md`!)*
+
+### Smart security design choice
+
+Instead of adding `?all=true` to `/dashboard/usage/summary/` (where one forgotten `if request.user.role == "admin":` check leaks everyone's data!), this repo puts system-wide analytics on **dedicated URLs** (`/system/...`) protected by `permission_classes = [IsStaffOrAbove]`.
 
 ## Do
 
-1. Read `apps/dashboard/views.py` below (key pieces) and open `apps/dashboard/serializers.py` and `apps/dashboard/urls.py`.
-2. Trace `_parse_int_param(value, default=30, min_v=1, max_v=90)` on these inputs:
-   - `None` → `30`
-   - `"abc"` → `30`
-   - `"-5"` → `1`
-   - `"9999"` → `90`
-   - `"14"` → `14`
+1. Open `apps/dashboard/urls.py`, `apps/dashboard/serializers.py`, and `apps/dashboard/views.py`.
+2. Notice `apps/dashboard/serializers.py` defines response schemas purely for **OpenAPI documentation** (`@extend_schema(responses=...)`)—the views pass selector dicts straight into `success(...)`!
+3. Trace `_parse_int_param()` on four inputs: `None`, `"abc"`, `"-5"`, and `"9999"` with `(default=30, min_v=1, max_v=90)`.
 
 ## Check
 
-- Invalid or missing parameters fall back gracefully to `default` instead of crashing with `500 ValueError`.
-- Out-of-range numbers clamp cleanly to `[min_v, max_v]`, protecting the database from requests like `?days=999999` or `?limit=1000000`.
-- Remember: `OverviewSerializer` and friends in `apps/dashboard/serializers.py` are used for `@extend_schema` OpenAPI documentation; the views return the plain dicts directly through `success(data)`.
+Predicted from `_parse_int_param()`:
+- `None` -> `30`
+- `"abc"` -> `30` (`ValueError` caught cleanly — no 500!)
+- `"-5"` -> `1` (clamped to `min_v`)
+- `"9999"` -> `90` (clamped to `max_v`)
 
 ## Line by line
 
-### Piece 1: `apps/dashboard/views.py` (user overview & helper)
+### Piece 1 — `_parse_int_param` and `OverviewView`
 
 <!-- source: apps/dashboard/views.py:34-61 -->
 ```python
@@ -78,10 +81,10 @@ class OverviewView(APIView):
         return success(data)
 ```
 
-- **Lines 34–39** · Clean clamping idiom: `max(min_v, min(max_v, n))`.
-- **Lines 53–60** · Aggregates four subsystems in one HTTP call so the frontend loads the main dashboard screen without firing four parallel requests.
+- **Line 39:** Classic Python clamping idiom `max(min_v, min(max_v, n))` prevents callers from requesting `?days=100000` (huge DB scan) or `?days=-1` (nonsense date window).
+- **Lines 53–60:** Bundles 4 dashboard widgets into one HTTP round-trip so the frontend loads fast with a single request instead of four. Notice `subscription` returns `None` cleanly if a user somehow has no active subscription (no 404 crash!).
 
-### Piece 2: `apps/dashboard/views.py` (staff-only system endpoints)
+### Piece 2 — Staff-only system views
 
 <!-- source: apps/dashboard/views.py:120-170 -->
 ```python
@@ -138,30 +141,86 @@ class SystemMonthlyChartView(APIView):
         return success(monthly_chart(None, months=months))
 ```
 
-- **Lines 126–127** · Separate class with `permission_classes = [IsStaffOrAbove]`: customers get `403`, anonymous callers get `401`.
-- **Lines 136–138** · Calls `usage_summary(None, days=30)` and omits the `user=` filter on `APIKey` to count all active keys system-wide.
+- **Lines 123–126:** Notice the author's clear design rationale right in the comment! Separate endpoints + explicit permission class = much harder to accidentally expose across tenants.
+- **Line 141:** Calls `get_user_model()` instead of importing `User` directly—good Django habit so `dashboard` stays decoupled from `AUTH_USER_MODEL`.
+
+### Piece 3 — `apps/dashboard/serializers.py` (docs-only serializers)
+
+<!-- source: apps/dashboard/serializers.py:1-47 -->
+```python
+"""Dashboard response serializers — documented in OpenAPI."""
+from __future__ import annotations
+
+from rest_framework import serializers
+
+
+class UsageSummarySerializer(serializers.Serializer):
+    window_days = serializers.IntegerField()
+    total_requests = serializers.IntegerField()
+    error_requests = serializers.IntegerField()
+    success_rate = serializers.FloatField()
+    avg_response_ms = serializers.IntegerField()
+
+
+class DailyChartPointSerializer(serializers.Serializer):
+    date = serializers.DateField()
+    count = serializers.IntegerField()
+    errors = serializers.IntegerField()
+
+
+class MonthlyChartPointSerializer(serializers.Serializer):
+    month = serializers.CharField()
+    count = serializers.IntegerField()
+    errors = serializers.IntegerField()
+
+
+class RecentRequestSerializer(serializers.Serializer):
+    method = serializers.CharField()
+    path = serializers.CharField()
+    status_code = serializers.IntegerField()
+    response_ms = serializers.IntegerField()
+    created_at = serializers.DateTimeField()
+
+
+class OverviewSerializer(serializers.Serializer):
+    user_summary = serializers.DictField()
+    subscription = serializers.DictField(allow_null=True)
+    usage = UsageSummarySerializer()
+    api_keys_active = serializers.IntegerField()
+
+
+class SystemOverviewSerializer(serializers.Serializer):
+    """System-wide totals for the staff dashboard."""
+
+    usage = UsageSummarySerializer()
+    api_keys_active = serializers.IntegerField()
+    users_total = serializers.IntegerField()
+```
+
+- **Lines 7–47:** None of these classes are instantiated in `views.py`. They exist purely so `@extend_schema(responses=...)` tells Swagger and Redoc what keys each selector returns (including `RecentRequestSerializer` for `/requests/recent/`).
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| `?days=abc` still returns 30 days of data instead of `400` | `_parse_int_param` intentionally falls back to `default` on `ValueError`. | Expected behavior—not a crash. |
-| `403` on `/api/v1/dashboard/system/overview/` | Your user's `role` is `"customer"`. | Only `"staff"` or `"admin"` roles pass `IsStaffOrAbove`. |
+|---|---|---|
+| `?days=abc` silently returns 30 days of data instead of `400` | `_parse_int_param()` catches `ValueError` and returns `default`. | Expected design choice for forgiving chart queries. |
+| Customer JWT gets `403` on `/api/v1/dashboard/system/overview/` | `IsStaffOrAbove` blocks `"customer"` role. | Expected! Only `"staff"` or `"admin"` roles can call `/system/*`. |
+| Swagger shows `OverviewSerializer`, yet code doesn't instantiate it | Serializers in `apps/dashboard/serializers.py` are used only by `@extend_schema(...)` to document response shapes. | If you change a selector's dict keys, remember to update the matching serializer so OpenAPI stays accurate! |
 
 ## Quiz
 
-1. Why did the author build separate `/system/...` endpoints instead of adding `?all=true` to `/dashboard/overview/`?
-2. What does `_parse_int_param("500", 30, 1, 90)` return?
-3. Why does `apps/dashboard/` not contain `models.py` or `services.py`?
+1. Why did the author create three separate `/system/` views instead of adding `?scope=system` to the existing dashboard views?
+2. What does `_parse_int_param("999", 30, 1, 90)` return? What does `_parse_int_param("not-a-number", 30, 1, 90)` return?
+3. If someone adds a new field `"p95_ms"` to `usage_summary()` in `apps/analytics/selectors.py`, what file in `apps/dashboard/` must they update so Swagger/Redoc stays accurate?
 
 ---
 
-**Previous:** [6.2 · Aggregation Selectors and Rollups](02-aggregation-selectors-and-rollups.md) · **Next:** [Part 7 · Async Ops, Testing, and Capstone](../07-async-ops-testing-and-capstone/README.md)
+**Previous:** [6.2 · Aggregation selectors and daily rollups](02-aggregation-selectors-and-rollups.md) · **Next:** [Part 7 · Background Jobs, Production, Testing & Capstone](../07-async-ops-testing-and-capstone/README.md)
 
 <details><summary>Quiz answers</summary>
 
-1. Separating the endpoints lets DRF enforce `IsStaffOrAbove` directly on the view class, making it much harder for a query-parameter bug to accidentally leak system-wide metrics to regular customers.
-2. `90` (`max(1, min(90, 500))`).
-3. It is a read-only composition layer that reuses models and selectors from `users`, `subscriptions`, `api_keys`, and `analytics`.
+1. Separate URLs let DRF enforce `permission_classes = [IsStaffOrAbove]` declaratively on the entire class, preventing privilege-escalation bugs where a query-parameter flag accidentally bypasses role checks.
+2. `"999"` returns `90` (clamped to `max_v`); `"not-a-number"` returns `30` (`default`).
+3. `apps/dashboard/serializers.py` (`UsageSummarySerializer`), because the views return the selector dicts directly while `@extend_schema` uses the serializer to generate the OpenAPI contract.
 
 </details>

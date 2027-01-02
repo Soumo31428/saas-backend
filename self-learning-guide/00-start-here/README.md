@@ -1,14 +1,16 @@
-# Part 0 · Orientation and Setup
+# Part 0 · Start Here
 
-**Time:** about 40 min · **Before this:** nothing (start here!)
+**Time:** about 35 minutes · **Before this:** nothing (start here!)
 
-In this part you will learn how to navigate this guide safely, inspect what tools are already installed on your machine, understand the two ways to run the project, and map the top-level folders before reading any application code.
+In this part you learn how to use the course, what tools are available on a typical machine versus what was run while writing this guide, and what every single feature and folder in `saas-backend-api` does before reading deep code.
+
+## Lessons
 
 | # | Lesson | Focus |
-| --- | --- | --- |
-| 0.1 | [How This Guide Works](01-how-this-guide-works.md) | Course structure, basic-Python baseline, safety rules, and evidence labels |
-| 0.2 | [Setup and Project Map](02-setup-and-project-map.md) | Top-level folder tour, checking local tools, Docker vs local Python, `.env.example` |
+|---|---|---|
+| 0.1 | [How this guide works](01-how-this-guide-works.md) | Study habits, six-section format, read-only rules, verification markers, and local tool check |
+| 0.2 | [Project map and features](02-project-map-and-features.md) | Complete feature inventory, top-level folders, app responsibilities, and docs-vs-code mismatches |
 
 ---
 
-Back to [Guide Home](../README.md) · Next part: [Part 1 · Foundations](../01-foundations/README.md)
+**Back:** [Guide home](../README.md) · **Next part:** [Part 1 · Foundations](../01-foundations/README.md)

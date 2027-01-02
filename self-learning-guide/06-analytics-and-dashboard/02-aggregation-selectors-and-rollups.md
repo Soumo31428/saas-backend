@@ -1,64 +1,52 @@
-# 6.2 · Aggregation Selectors and Rollups
+# 6.2 · Aggregation Selectors and Daily Rollups
 
-**Time:** 30 min · **Before this:** [6.1 · Request Logging Middleware and Models](01-request-logging-middleware-and-models.md) · **Part:** [Part 6](README.md)
+**Time:** 30 minutes · **Before this:** [6.1 · Request logging middleware and models](01-request-logging-middleware-and-models.md) · **Part:** [Part 6](README.md)
 
 **You will learn:**
-- Why `_scope(qs, user)` must *not* be written as `qs.filter(user=user)` when `user=None`
-- How `daily_chart` zero-fills missing days for smooth frontend charts
-- Which queries actually hit `DailyUsage` vs `RequestLog` (**README-vs-code mismatch**)
-- How `rollup_daily_usage` stays idempotent with `update_or_create`
+- Why `_scope(qs, user)` explicitly checks `if user is None` instead of passing `user=None` to `.filter()`.
+- How `usage_summary()`, `daily_chart()`, `monthly_chart()`, `recent_requests()`, and `rollup_daily_usage()` work.
+- Why `daily_chart()` zero-fills missing dates, and where `README.md` exaggerates `DailyUsage` usage.
 
 ## Read
 
-`apps/analytics/selectors.py` powers both customer charts (passing `user=request.user`) and staff system-wide charts (passing `user=None`).
+Here are all five functions in `apps/analytics/selectors.py`:
 
-### Crucial ORM trap: `filter(user=None)` ≠ "all users"!
+| Function | Table queried | Supports `user=None` (staff system-wide)? | What it returns |
+|---|---|---|---|
+| `usage_summary(user, days=30)` | `RequestLog` | Yes | Dict with `window_days`, `total_requests`, `error_requests`, `success_rate`, `avg_response_ms` |
+| `daily_chart(user, days=30)` | `RequestLog` | Yes | List of `days` dicts (`date`, `count`, `errors`), **zero-filled** for quiet days |
+| `monthly_chart(user, months=6)` | **`DailyUsage`** | Yes | List of `{month: "YYYY-MM", count, errors}` sorted by month (NOT zero-filled!) |
+| `recent_requests(user, limit=20)` | `RequestLog` | No (always scoped to `user`) | Latest `limit` requests |
+| `rollup_daily_usage(target_date=None)` | Reads `RequestLog`, writes `DailyUsage` | Aggregates all non-null users | Number of `(user, date)` rows created/updated |
 
-In SQL/Django, `RequestLog.objects.filter(user=None)` generates `WHERE user_id IS NULL`—which returns **anonymous traffic only**, NOT everyone's traffic! That is why `_scope` explicitly branches:
+### README vs actual code
 
-```python
-return qs if user is None else qs.filter(user=user)
-```
+`README.md` line 32 says: *"dashboard queries hit the rollup, not the raw logs."* In the actual code above, **only `monthly_chart()` reads `DailyUsage`!** The other three read `RequestLog` directly so recent stats appear live before the nightly rollup runs.
 
-### Pen-and-paper walkthrough of `daily_chart(user, days=5)`
+### Hand-worked example: `daily_chart(user, days=4)`
 
-Suppose today is `2026-05-10`, and `RequestLog` only has data on `2026-05-07` (`3` requests, `1` error) and `2026-05-10` (`2` requests, `0` errors):
-1. `start = 2026-05-10 - timedelta(days=4)` → `2026-05-06`.
-2. Database returns only 2 rows: `{2026-05-07: (3, 1), 2026-05-10: (2, 0)}`.
-3. Loop `i in range(5)` fills every gap with zeros:
-   - `2026-05-06`: `{"count": 0, "errors": 0}`
-   - `2026-05-07`: `{"count": 3, "errors": 1}`
-   - `2026-05-08`: `{"count": 0, "errors": 0}`
-   - `2026-05-09`: `{"count": 0, "errors": 0}`
-   - `2026-05-10`: `{"count": 2, "errors": 0}`
-
-That way line charts never skip empty days!
-
-### README-vs-code mismatch & small date caveat
-
-- `README.md` says: *"dashboard queries hit the rollup, not the raw logs"*. In the actual code:
-  - `usage_summary` → reads **`RequestLog`** (raw!)
-  - `daily_chart` → reads **`RequestLog`** (raw!)
-  - `recent_requests` → reads **`RequestLog`** (raw!)
-  - `monthly_chart` → reads **`DailyUsage`** (the rollup!)
-- Notice `monthly_chart` line 89 uses `timedelta(days=31 * (months - 1))` as an approximate month subtraction (which can occasionally include an extra earlier month around February/30-day months—e.g., `today = 2026-03-01`, `months = 2`: `Mar 1 - 31 days = Jan 29` → `.replace(day=1)` gives `2026-01-01`, covering **3** calendar months: Jan, Feb, Mar!).
+Suppose today is `2026-05-10`, so `start = 2026-05-10 - 3 days = 2026-05-07`.
+Suppose `RequestLog` has 3 rows on `2026-05-08` (1 with status 500) and 2 rows on `2026-05-10` (0 errors).
+- `by_day` = `{2026-05-08: {"day": ..., "count": 3, "errors": 1}, 2026-05-10: {"day": ..., "count": 2, "errors": 0}}`
+- The loop `for i in range(4):` fills `2026-05-07` and `2026-05-09` with `count: 0, errors: 0` so a frontend line chart gets an evenly spaced 4-point x-axis!
 
 ## Do
 
-1. Read `apps/analytics/selectors.py` below (split into two pieces).
-2. Check line 43 (`usage_summary`): what does `success_rate` return when a brand-new user has `total = 0` requests?
-3. Check line 131 (`rollup_daily_usage`): why does it filter `user__isnull=False`?
+1. Open `apps/analytics/selectors.py` (145 lines) and trace `_scope()` through `usage_summary()`, `daily_chart()`, `monthly_chart()`, and `rollup_daily_usage()`.
+2. Spot one tiny math detail in `monthly_chart()` line 90: `timedelta(days=31 * (months - 1))` can step slightly into an extra month across shorter months like February (e.g., `months=6` could return up to 7 month buckets when `31 * 5 = 155` days crosses into an earlier month!).
 
 ## Check
 
-- Brand-new user (`total = 0`) → returns `100.0` instead of crashing with `ZeroDivisionError`!
-- `rollup_daily_usage` filters `user__isnull=False` because `DailyUsage.user` is a required non-null foreign key (`analytics/models.py:51-55`).
+Verify from `apps/analytics/selectors.py`:
+- When `total == 0`, `usage_summary()` avoids division-by-zero (`ZeroDivisionError`) and returns `success_rate: 100.0`.
+- `error_count` / `errors` counts HTTP status codes `>= 400` (both `4xx` client errors and `5xx` server errors).
+- `rollup_daily_usage()` defaults `target_date` to **yesterday** (`timezone.now().date() - timedelta(days=1)`) and filters `user__isnull=False` so anonymous logs don't crash `DailyUsage`'s non-null `user` FK.
 
 ## Line by line
 
-### Piece 1: `apps/analytics/selectors.py` (summary & charts)
+### Piece 1 — `_scope` and `usage_summary`
 
-<!-- source: apps/analytics/selectors.py:19-98 -->
+<!-- source: apps/analytics/selectors.py:19-46 -->
 ```python
 def _scope(qs, user):
     """Limit a queryset to one user, or leave it system-wide when user is None.
@@ -88,8 +76,16 @@ def usage_summary(user, days: int = 30) -> dict[str, Any]:
         "success_rate": round(((total - errors) / total) * 100, 2) if total else 100.0,
         "avg_response_ms": int(aggregates["avg_ms"] or 0),
     }
+```
 
+- **Lines 19–26:** Classic Django ORM bug prevented cleanly! Calling `.filter(user=None)` generates `WHERE user_id IS NULL` (only anonymous rows), **not** "all rows". `_scope` makes the distinction explicit and impossible to miss.
+- **Line 35:** Conditional aggregation (`Count("id", filter=Q(status_code__gte=400))`) computes total count, error count, and average latency in **one** SQL query instead of three!
+- **Line 44:** `if total else 100.0` prevents `ZeroDivisionError` for brand-new users with zero traffic.
 
+### Piece 2 — `daily_chart` and `monthly_chart`
+
+<!-- source: apps/analytics/selectors.py:49-98 -->
+```python
 def daily_chart(user, days: int = 30) -> list[dict[str, Any]]:
     """Daily request counts for chart consumption.
 
@@ -142,11 +138,11 @@ def monthly_chart(user, months: int = 6) -> list[dict[str, Any]]:
     return [{"month": k, **v} for k, v in sorted(buckets.items())]
 ```
 
-- **Line 35** · Conditional aggregation (`Count("id", filter=Q(status_code__gte=400))`) computes total requests, error count, and average latency in **one** SQL query!
-- **Line 58** · `TruncDate("created_at")` groups timestamps by UTC calendar day inside PostgreSQL.
-- **Lines 90–98** · Notice `monthly_chart` does **not** zero-fill missing months (unlike `daily_chart`, which zero-fills missing days).
+- **Lines 58–66:** `TruncDate("created_at")` + `.values("day").annotate(...)` generates SQL `GROUP BY DATE(created_at)`—fast aggregation inside PostgreSQL instead of loading thousands of rows into Python!
+- **Lines 70–79:** Guarantees `len(out) == days` with ISO `"YYYY-MM-DD"` dates.
+- **Lines 89–95:** Uses Python `dict.setdefault(...)` to roll daily rows into `"YYYY-MM"` buckets in memory (small table!). Note `monthly_chart` only includes months that have `DailyUsage` rows—unlike `daily_chart`, it does not zero-fill empty months.
 
-### Piece 2: `apps/analytics/selectors.py` (nightly rollup)
+### Piece 3 — `rollup_daily_usage`
 
 <!-- source: apps/analytics/selectors.py:118-145 -->
 ```python
@@ -180,30 +176,30 @@ def rollup_daily_usage(target_date: date | None = None) -> int:
     return count
 ```
 
-- **Lines 123–131** · Defaults to yesterday (`timezone.now().date() - timedelta(days=1)`), groups by `user_id`, and computes counts + averages in PostgreSQL.
-- **Lines 134–144** · `update_or_create` makes retrying a failed or backfilled rollup completely safe.
+- **Lines 133–141:** **Idempotent!** If Celery Beat accidentally runs yesterday's rollup twice (or an engineer re-runs it manually to backfill), `update_or_create` cleanly overwrites the existing `(user_id, target_date)` row instead of doubling counts or crashing on `uniq_daily_usage_per_user_per_day`!
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| `monthly_chart` returns `[]` even after making API calls today | `monthly_chart` reads `DailyUsage`, which is only populated when `rollup_daily_usage` runs (default: yesterday!). | Run/schedule the rollup task for today's date if testing locally. |
-| System dashboard accidentally shows `0` requests after refactoring `_scope` to `filter(user=user)` | Passing `None` to `filter(user=...)` produces `WHERE user_id IS NULL`. | Always keep the explicit `if user is None` branch! |
+|---|---|---|
+| `GET /dashboard/usage/monthly/` returns `[]` even after making API calls today | `monthly_chart()` reads `DailyUsage`, which is only populated when `rollup_daily_usage` runs (default: yesterday). | Run the rollup task in Celery/shell (or configure Beat in `/admin/` — see Part 7.1). |
+| Staff dashboard shows 0 users' traffic when calling `filter(user=None)` in a custom selector | Django interprets `user=None` as `WHERE user_id IS NULL`. | Always reuse `_scope(qs, user)`. |
+| `daily_chart` shows fewer requests than expected right around midnight UTC | `TIME_ZONE = "UTC"` in `config/settings/base.py:175`. | Remember all dates/rollups group in UTC, not your local timezone. |
 
 ## Quiz
 
-1. Why does `_scope(qs, user)` check `if user is None` instead of writing `qs.filter(user=user)`?
-2. Which selector functions in `apps/analytics/selectors.py` read `DailyUsage`, and which read `RequestLog`?
-3. What makes `rollup_daily_usage()` safe to re-run twice for the same date?
+1. Why would replacing `_scope(qs, user)` with `qs.filter(user=user)` silently break all three staff `/dashboard/system/` endpoints?
+2. Why is `rollup_daily_usage()` safe to run twice for the same date?
+3. Which dashboard selector actually queries `DailyUsage` instead of raw `RequestLog`?
 
 ---
 
-**Previous:** [6.1 · Request Logging Middleware and Models](01-request-logging-middleware-and-models.md) · **Next:** [6.3 · Dashboard and Staff Endpoints](03-dashboard-and-staff-endpoints.md)
+**Previous:** [6.1 · Request logging middleware and models](01-request-logging-middleware-and-models.md) · **Next:** [6.3 · Dashboard and staff endpoints](03-dashboard-and-staff-endpoints.md)
 
 <details><summary>Quiz answers</summary>
 
-1. In Django's ORM, `filter(user=None)` means `WHERE user_id IS NULL` (anonymous rows only), not "no filter / all users".
-2. Only `monthly_chart()` reads `DailyUsage`. `usage_summary()`, `daily_chart()`, and `recent_requests()` all read the raw `RequestLog` table (despite `README.md` stating dashboard queries hit the rollup).
-3. It uses `DailyUsage.objects.update_or_create(user_id=..., date=target_date, defaults=...)`, backed by the `uniq_daily_usage_per_user_per_day` constraint, so re-running updates the existing row instead of duplicating it.
+1. Passing `user=None` to Django's `.filter(user=None)` translates to SQL `WHERE user_id IS NULL` (anonymous traffic only), NOT "no filter / all users".
+2. It calls `DailyUsage.objects.update_or_create(user_id=..., date=target_date, defaults=...)`, updating the single row matching the `(user, date)` unique constraint rather than inserting a duplicate or adding onto the old count.
+3. Only `monthly_chart()`. `usage_summary()`, `daily_chart()`, and `recent_requests()` still read `RequestLog` directly.
 
 </details>

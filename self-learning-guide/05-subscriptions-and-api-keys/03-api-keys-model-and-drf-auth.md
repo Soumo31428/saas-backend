@@ -1,46 +1,54 @@
-# 5.3 · API Keys Model and DRF Authentication
+# 5.3 · API Key Model and DRF Auth Class
 
-**Time:** 30 min · **Before this:** [5.2 · Subscription Services, Middleware, and API](02-subscription-services-middleware-and-api.md) · **Part:** [Part 5](README.md)
+**Time:** 25 minutes · **Before this:** [5.2 · Subscription services, middleware, and API](02-subscription-services-middleware-and-api.md) · **Part:** [Part 5](README.md)
 
 **You will learn:**
-- Why `APIKey` stores a 12-character **`prefix`** alongside the 64-character **SHA-256 `key_hash`**
-- How `APIKeyAuthentication` plugs into DRF and accepts two header formats
-- Why `raise ... from None` prevents leaking raw invalid bytes in auth errors
-- How `apps/api_keys/schema.py` teaches OpenAPI/Swagger about `X-API-Key`
+- How `APIKey` generates `sk_live_...` keys, displays a 12-character prefix, and stores only the SHA-256 hash.
+- How `APIKeyAuthentication` authenticates requests from either `X-API-Key` or `Authorization: Api-Key`.
+- Why `raise ... from None` hides raw header bytes, and how `request.auth` carries the `APIKey` object.
+- How `apps/api_keys/schema.py` makes Swagger UI show the API-key lock icon.
 
 ## Read
 
-When a customer's script wants to call your API automatically every night, short-lived 15-minute JWTs are inconvenient. **API keys** (`sk_live_<random>`) solve this:
+> **How this repo uses DRF authentication**
+> - *Usually in tutorials:* One auth backend (session cookies or JWT only).
+> - *In this repo:* `REST_FRAMEWORK["DEFAULT_AUTHENTICATION_CLASSES"]` (`config/settings/base.py:191-194`) tries `JWTAuthentication` first, then `APIKeyAuthentication`. Both are stateless headers, and `APIKeyAuthentication` returns `(candidate.user, candidate)` so downstream code can inspect `request.auth` (or returns `None` when no API-key header is sent, so DRF falls through cleanly).
 
-1. **Key format**: `"sk_live_"` (8 chars) + `secrets.token_urlsafe(32)` (~43 random URL-safe chars) = ~51 chars total.
-2. **Stored in DB**:
-   - `prefix`: first 12 characters (e.g., `sk_live_a1b2`) — **indexed** for fast lookup and safe to show in the dashboard UI so users can tell keys apart!
-   - `key_hash`: SHA-256 of the *full* key (`unique=True`).
-   - Full plaintext key: **never stored**—shown once on creation.
-3. **Authentication path** (inside `APIKeyAuthentication.authenticate`):
-   - Accepts either `X-API-Key: sk_live_...` OR `Authorization: Api-Key sk_live_...`.
-   - Returns `None` if neither header is present (letting DRF try other auth classes like `JWTAuthentication`!).
-   - Looks up active rows matching `prefix`, loops through candidates (usually 1!), and checks hashes with `constant_time_compare`.
-   - On success, returns `(candidate.user, candidate)`—setting `request.user` to the owner and `request.auth` to the `APIKey` row!
+Think of an API key like a **luggage claim tag + tamper-proof fingerprint**:
+- The user gets the full key once (`sk_live_<43 random chars>` — 51 chars total!).
+- PostgreSQL saves only:
+  - `prefix`: first 12 characters (e.g., `sk_live_a1b2`) — **indexed** for fast lookup and shown in UI lists so users recognize which key is which.
+  - `key_hash`: 64-character SHA-256 hex digest of the full key.
+- When a script calls the API with `X-API-Key: sk_live_...`:
+  1. Slice the first 12 chars (`split_prefix`).
+  2. Query active (`revoked_at IS NULL`) keys with that prefix (usually 1 row!).
+  3. Compare `candidate.key_hash` against `compute_hash(plaintext)` using `constant_time_compare`.
+  4. Reject disabled users (`not candidate.user.is_active`), stamp `last_used_at`, and return `(candidate.user, candidate)`.
+
+### Two accepted headers
+
+1. `X-API-Key: sk_live_<your_key>`
+2. `Authorization: Api-Key sk_live_<your_key>`
+
+If **neither** header is present, `authenticate()` returns `None`—DRF's signal meaning "this auth class doesn't apply; let other auth classes (or `AllowAny`) handle it." Notice how different that is from raising `AuthenticationFailed` (when a key *was* sent and is invalid/revoked).
 
 ## Do
 
-1. Read `apps/api_keys/models.py`, `apps/api_keys/authentication.py`, and `apps/api_keys/schema.py` below.
-2. Open `apps/api_keys/apps.py` to see how `schema.py` gets imported automatically at startup inside `ready()`.
-3. Trace what happens when a request carries:
-   - Case A: `Authorization: Bearer <jwt>` (no `X-API-Key`)
-   - Case B: `X-API-Key: sk_live_totallyfake`
-   - Case C: a valid, non-revoked key belonging to a user with `is_active = False`
+1. Open `apps/api_keys/models.py`, `apps/api_keys/authentication.py`, `apps/api_keys/schema.py`, and `apps/api_keys/apps.py`.
+2. Double-check the `prefix` length: `"sk_live_"` is 8 characters, so `PREFIX_LEN_FOR_DISPLAY = 12` keeps 4 random base64url chars (`64^4 = 16,777,216` possible prefixes — plenty to narrow DB candidates down to ~1 row!).
+3. Test `generate_plaintext_key` logic in standard Python (illustrative example):
+
+```powershell
+python -c "import secrets; k = 'sk_live_' + secrets.token_urlsafe(32); print('len=', len(k), 'prefix=', k[:12])"
+```
 
 ## Check
 
-- Case A: `JWTAuthentication` runs first and succeeds before `APIKeyAuthentication` even runs; if JWT wasn't present, `_extract_key` returns `None` to fall through.
-- Case B: `prefix` is `"sk_live_tota"`, no matching candidate passes `constant_time_compare`, raises `AuthenticationFailed("Invalid API key.")` → HTTP `401`.
-- Case C: Hash matches, line 40 checks `candidate.user.is_active` → raises `AuthenticationFailed("User account is disabled.")` → HTTP `401`.
+Output should show `len= 51` and a 12-char `prefix` starting with `sk_live_`. Notice **never** print or log a real production key in app code.
 
 ## Line by line
 
-### Piece 1: `apps/api_keys/models.py`
+### Piece 1 — `apps/api_keys/models.py`
 
 <!-- source: apps/api_keys/models.py:13-68 -->
 ```python
@@ -102,10 +110,10 @@ def compute_hash(plaintext: str) -> str:
     return hash_token(plaintext)
 ```
 
-- **Line 12** · `"sk_live_"` makes leaked keys instantly recognizable (including by secret scanners like `gitleaks`—see `.gitleaks.toml` in Lesson 7.3!).
-- **Line 49** · `mark_used()` uses `.update(last_used_at=...)` rather than `self.save()` so it updates just one column cleanly without overwriting `revoked_at` if the key is revoked at the same moment.
+- **Line 13:** Why prefix keys with `sk_live_`? Both humans and automated secret scanners (like **gitleaks** in CI — see Part 7.2!) instantly spot leaked `sk_live_` keys in Git commits or logs.
+- **Line 51:** `mark_used()` uses `.update(last_used_at=...)` directly instead of `.save()` so it doesn't overwrite concurrent updates to `revoked_at` or `name` (and runs a tiny single-column UPDATE).
 
-### Piece 2: `apps/api_keys/authentication.py`
+### Piece 2 — `apps/api_keys/authentication.py`
 
 <!-- source: apps/api_keys/authentication.py:21-71 -->
 ```python
@@ -162,12 +170,13 @@ class APIKeyAuthentication(authentication.BaseAuthentication):
         return None
 ```
 
-- **Line 25** · Django uppercases HTTP headers and prefixes them with `HTTP_`, replacing `-` with `_`, so `X-API-Key` becomes `request.META["HTTP_X_API_KEY"]`.
-- **Lines 42–45** · Failure to update `last_used_at` is logged and swallowed so a transient write issue does not lock out a valid key.
-- **Lines 52–53** · Implementing `authenticate_header` tells DRF to return `401` (with `WWW-Authenticate: Api-Key`) instead of `403`.
-- **Lines 67–70** · Thoughtful security detail! `from None` hides the chained `UnicodeDecodeError` so raw secret bytes aren't echoed into logs or debug pages. *(Tiny edge case on line 64: `auth[0].decode("ascii")` sits outside the `try`, so non-ASCII bytes in the auth scheme keyword itself could raise `UnicodeDecodeError`.)*
+- **Lines 44–47:** A failed `mark_used()` write logs the error without blocking an otherwise valid authenticated request.
+- **Line 42:** Note `APIKeyAuthentication` checks `is_active`, **not** `is_verified` (unlike `LoginView`).
+- **Lines 53–54:** Defining `authenticate_header()` tells DRF to reply with HTTP **`401 Unauthorized`** (not `403`) plus `WWW-Authenticate: Api-Key` when `AuthenticationFailed` is raised!
+- **Lines 67–70:** `from None` drops Python's chained `UnicodeDecodeError`, ensuring raw malformed bytes from the header don't leak into logs or error messages.
+- **Line 64 edge case:** Notice `auth[0].decode("ascii")` is *outside* the `try` block—if a client sent non-ASCII bytes in the auth *scheme name* itself (before the space), line 64 would raise an unhandled `UnicodeDecodeError` (`500`). Good sharp-eye detail!
 
-### Piece 3: `apps/api_keys/schema.py`
+### Piece 3 — `apps/api_keys/schema.py` & `apps.py`
 
 <!-- source: apps/api_keys/schema.py:1-12 -->
 ```python
@@ -185,29 +194,30 @@ class APIKeyAuthScheme(OpenApiAuthenticationExtension):
         return {"type": "apiKey", "in": "header", "name": "X-API-Key"}
 ```
 
-- **Lines 7–12** · Connects our custom auth class to `SPECTACULAR_SETTINGS["SECURITY"]` in `config/settings/base.py`, putting an **Authorize** button for `X-API-Key` inside Swagger UI!
+- **Lines 7–12:** Connects custom `APIKeyAuthentication` to the `APIKeyAuth` security scheme declared in `SPECTACULAR_SETTINGS` (`config/settings/base.py:254`). Loaded via `APIKeysConfig.ready()` in `apps/api_keys/apps.py`.
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| `401` `"Invalid API key."` after sending a revoked key | Query on line 36 filters `revoked_at__isnull=True`. | Create or rotate a new key; revoked keys can never be reactivated. |
-| Swagger UI missing the `X-API-Key` option | `apps/api_keys/apps.py:ready()` wasn't importing `schema.py`. | Confirm `"apps.api_keys"` is in `LOCAL_APPS` (`config/settings/base.py:72`). |
+|---|---|---|
+| Sending `Authorization: Api-Key sk_live_...` returns `401` | Either key is wrong/revoked, or user `is_active=False`, or key has extra whitespace. | Check active keys via `GET /api/v1/api-keys/` and compare `prefix` (first 12 chars). |
+| Non-ASCII bytes in `Authorization:` scheme return `500` | Line 64 calls `auth[0].decode("ascii")` outside `try/except`. | Send pure ASCII headers (`Api-Key`). |
+| Gitleaks CI flags a fake test key starting with `sk_live_` | Secret scanners flag Stripe-like `sk_live_` prefixes! | See `.gitleaks.toml` in Part 7.2 for how `sk_live_totallyfake` is allowlisted. |
 
 ## Quiz
 
-1. Why does `APIKey` store a `prefix` column if `key_hash` already uniquely identifies the key?
-2. What does `APIKeyAuthentication.authenticate()` return when *neither* `X-API-Key` nor `Authorization: Api-Key` is present, and why is that different from raising `AuthenticationFailed`?
-3. Why does line 70 of `apps/api_keys/authentication.py` use `from None`?
+1. Why does `APIKeyAuthentication.authenticate()` return `None` when no API-key header is present, instead of raising `AuthenticationFailed`?
+2. Why does `authenticate()` query by `prefix` first and then loop with `constant_time_compare`, instead of querying `APIKey.objects.filter(key_hash=provided_hash)` directly?
+3. What does `from None` accomplish on line 70 of `apps/api_keys/authentication.py`?
 
 ---
 
-**Previous:** [5.2 · Subscription Services, Middleware, and API](02-subscription-services-middleware-and-api.md) · **Next:** [5.4 · API Key Lifecycle and Endpoints](04-api-key-lifecycle-and-endpoints.md)
+**Previous:** [5.2 · Subscription services, middleware, and API](02-subscription-services-middleware-and-api.md) · **Next:** [5.4 · API key lifecycle and endpoints](04-api-key-lifecycle-and-endpoints.md)
 
 <details><summary>Quiz answers</summary>
 
-1. Two reasons: human usability (showing `sk_live_a1b2...` in lists so users recognize which key is which without exposing the secret) and indexed narrowing before running constant-time hash comparison.
-2. It returns `None`, signaling "this auth scheme does not apply—try the next auth class (or treat the caller as anonymous)". Raising `AuthenticationFailed` would immediately abort the request with `401`.
-3. `UnicodeDecodeError` quotes the raw bytes sent in the header. Using `from None` prevents leaking accidental secret material into exception chains or logs.
+1. Returning `None` tells DRF "no API key was supplied — try the next auth class (e.g., `JWTAuthentication`) or treat as anonymous." Raising `AuthenticationFailed` would immediately abort every JWT and public request with 401.
+2. Looking up by indexed `prefix` narrows candidates to usually one row, and comparing the SHA-256 hash in Python with `hmac.compare_digest` guarantees constant-time comparison (resisting timing side-channels).
+3. It suppresses the chained `UnicodeDecodeError`, which would otherwise include the raw bytes from the client's header in logs/tracebacks.
 
 </details>

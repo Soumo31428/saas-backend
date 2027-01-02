@@ -1,43 +1,48 @@
-# 4.3 · Auth Models and Custom JWT Claims
+# 4.3 · Auth Models and JWT Claims
 
-**Time:** 30 min · **Before this:** [4.2 · User Selectors, Services, and Endpoints](02-user-selectors-services-and-endpoints.md) · **Part:** [Part 4](README.md)
+**Time:** 30 minutes · **Before this:** [4.2 · User selectors, services, and endpoints](02-user-selectors-services-and-endpoints.md) · **Part:** [Part 4](README.md)
 
 **You will learn:**
-- How **one-shot tokens** (`EmailVerificationToken` and `PasswordResetToken`) prevent leaks and replay attacks
-- How `UserSession` records login devices using a JWT's **`jti`** (JWT ID)
-- How `CustomTokenObtainPairSerializer` embeds `email`, `role`, `is_verified`, and `plan` inside every JWT—and blocks unverified logins
+- How `EmailVerificationToken`, `PasswordResetToken`, and `UserSession` store one-shot hashed tokens and device sessions.
+- How `CustomTokenObtainPairSerializer` embeds `email`, `role`, `is_verified`, and `plan` into JWTs.
+- Two subtle details inside `tokens.py` (`is_active` check timing and `expires_at` missing from the `plan` query).
 
 ## Read
 
-`apps/authentication/models.py` stores three tables:
+Think of the three models in `apps/authentication/models.py` like **paper tickets and a sign-in clipboard**:
+- `EmailVerificationToken` — a one-use ticket emailed on signup (valid **24 hours**, `EMAIL_VERIFICATION_TOKEN_TTL_HOURS`).
+- `PasswordResetToken` — a one-use ticket emailed on forgot-password (valid **1 hour**, `PASSWORD_RESET_TOKEN_TTL_HOURS`).
+- `UserSession` — a clipboard line created at login storing the refresh token's unique ID (`jti`), browser/app (`user_agent`), and IP address.
 
-1. `EmailVerificationToken` (24-hour TTL, hashed, one-shot)
-2. `PasswordResetToken` (1-hour TTL, hashed, one-shot)
-3. `UserSession` (records `refresh_jti`, `user_agent`, `ip_address`, `revoked_at`, `last_seen_at`)
+Both token models store **only** `token_hash` (64-character SHA-256 hex digest). Once used, `consume()` sets `used_at` rather than deleting the row—leaving an audit trail and ensuring the same link can never be used twice.
 
-Think of a **one-shot token** like a movie ticket torn in half at the door: before entering, `used_at` is `None` and `expires_at` is in the future (`is_valid() == True`). Once consumed, `used_at` is stamped with the current time (`consume()`). Presenting the same link again fails immediately!
+### Custom JWT claims
 
-Meanwhile, `apps/authentication/tokens.py` customizes SimpleJWT's default login serializer so that:
-
-- Every JWT includes **`email`**, **`role`**, **`is_verified`**, and **`plan`** (so downstream services can read claims right off the token without a DB query!).
-- Note the subtle staleness trade-off: if a user upgrades from Free to Pro, their *existing* 15-minute access token still carries `"plan": "free"` until refreshed!
-- Inactive or unverified accounts are rejected with `401` (`account_disabled` or `email_not_verified`).
+When `CustomTokenObtainPairSerializer.get_token(user)` builds a JWT, SimpleJWT copies custom claims onto the refresh token and automatically mirrors them into the access token payload:
+- `user_id` (UUID string — added by SimpleJWT)
+- `email`
+- `role` (`"customer"`, `"staff"`, or `"admin"`)
+- `is_verified` (`True` / `False`)
+- `plan` (slug of the user's `active` subscription, defaulting to `"free"`)
 
 ## Do
 
-1. Read `apps/authentication/models.py` and `apps/authentication/tokens.py` below.
-2. Notice the subtle ordering in `tokens.py:38-45`: `super().validate(attrs)` runs *first* (checking email & password), and `if not self.user.is_verified:` runs *after*. Predict what HTTP response happens if an unverified user submits (a) the wrong password, vs (b) the right password.
-3. Also notice `EmailVerificationToken` and `PasswordResetToken` share identical columns and methods—worth observing how simple and explicit (though slightly duplicated) that is.
+1. Open `apps/authentication/models.py` and `apps/authentication/tokens.py`.
+2. Also check `config/settings/base.py` lines 226–237 to confirm how `SIMPLE_JWT` points to `CustomTokenObtainPairSerializer` (via `apps/authentication/serializers.py` line 9 re-export!).
+3. Check the two subtle details in `tokens.py`:
+   - Line 32 queries `active_sub.filter(status="active").select_related("plan").first()` — does it check `expires_at`? No! If a paid plan expired 5 minutes ago and the nightly Celery sweep hasn't run yet, the JWT still claims the old `plan`.
+   - Line 40 checks `if not self.user.is_active:` *after* `super().validate(attrs)` — Django's default `ModelBackend` already blocks inactive users inside `super().validate()`, returning a generic 401 before line 40 is reached!
 
 ## Check
 
-- Wrong password for an unverified user → `super().validate(attrs)` fails first with SimpleJWT's default 401 (does not reveal whether the account is verified!).
-- Right password for an unverified user → passes `super().validate(attrs)`, then line 41 raises `AuthenticationFailed("Email not verified...", code="email_not_verified")` → HTTP `401`.
-- Notice line 39 (`if not self.user.is_active:`): SimpleJWT's default `validate()` already rejects inactive users during authentication, so line 39 acts as an extra belt-and-suspenders guard.
+Confirm from the files you opened:
+- `_ActiveTokenManager.active()` exists on both token models (though services call `.filter(...)` + `.is_valid()` directly).
+- `SIMPLE_JWT["TOKEN_OBTAIN_SERIALIZER"]` in `config/settings/base.py:236` points to `"apps.authentication.serializers.CustomTokenObtainPairSerializer"`, which `serializers.py:9` re-exports from `.tokens`.
+- `UserSession.refresh_jti` has `unique=True, db_index=True`.
 
 ## Line by line
 
-### Piece 1: `apps/authentication/models.py` (one-shot tokens)
+### Piece 1 — `apps/authentication/models.py`
 
 <!-- source: apps/authentication/models.py:17-54 -->
 ```python
@@ -81,11 +86,8 @@ class EmailVerificationToken(BaseModel):
         self.save(update_fields=["used_at", "updated_at"])
 ```
 
-- **Lines 17–22** · Custom manager adding `.objects.active()` (defined as a helper, though `services.py` currently filters by `token_hash` and calls `.is_valid()` directly).
-- **Line 33** · `max_length=64` matches SHA-256 hex length; `unique=True` and `db_index=True` guarantee fast unique lookups.
-- **Line 50** · Checks *both* unused (`used_at is None`) and unexpired (`expires_at > timezone.now()`).
-
-### Piece 2: `apps/authentication/models.py` (`UserSession`)
+- **Lines 32, 48–50:** `token_hash` is indexed and unique (`max_length=64` fits SHA-256 hex). `is_valid()` enforces both "never used" (`used_at is None`) and "not expired" (`expires_at > now`).
+- **Lines 57–86** (`PasswordResetToken`) mirror this exact design using `PASSWORD_RESET_TOKEN_TTL_HOURS` (1 hour — shorter because password resets carry higher risk than email confirmation!).
 
 <!-- source: apps/authentication/models.py:89-118 -->
 ```python
@@ -121,29 +123,13 @@ class UserSession(BaseModel):
         self.save(update_fields=["revoked_at", "updated_at"])
 ```
 
-- **Line 102** · `refresh_jti` stores the unique JWT ID (`jti` claim) of the refresh token created at login.
-- **Line 104** · `GenericIPAddressField(null=True, blank=True)` accepts both IPv4 and IPv6 addresses (and allows `None` when no IP header is present).
-- **Lines 113–114** · `is_active` is a derived Python `@property`, not a DB column.
+- **Line 100:** `jti` ("JWT ID") is a unique claim SimpleJWT embeds in every refresh token. Storing `jti` (not the whole refresh token!) links a session row to a specific token without storing a usable credential in `auth_user_session`.
+- **Line 102:** `GenericIPAddressField(null=True, blank=True)` accepts both IPv4 and IPv6 addresses, or `None` if no IP is available.
 
-### Piece 3: `apps/authentication/tokens.py`
+### Piece 2 — `apps/authentication/tokens.py`
 
-<!-- source: apps/authentication/tokens.py:1-51 -->
+<!-- source: apps/authentication/tokens.py:16-51 -->
 ```python
-"""Custom JWT serializer that embeds RBAC and subscription claims.
-
-Downstream services can authorize from the JWT payload alone, avoiding a DB
-round-trip per request.
-"""
-from __future__ import annotations
-
-from typing import Any
-
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from rest_framework_simplejwt.tokens import RefreshToken
-
-from apps.common.exceptions import AuthenticationFailed
-
-
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     """Extends the default JWT serializer:
 
@@ -182,31 +168,33 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         return data
 ```
 
-- **Lines 24–35** · Calls `super().get_token(user)` to build the refresh token (SimpleJWT copies custom claims onto the paired access token too), then injects `email`, `role`, `is_verified`, and `plan`.
-- **Line 32** · `.select_related("plan")` fetches the subscription and its `Plan` row in **one SQL JOIN** instead of two queries.
-- **Line 47** · Lazy import of `UserSerializer` to include the user profile right inside the login response—saving the frontend an extra `GET /users/me/` call!
+- **Lines 25–35:** Customizes JWT creation. `select_related("plan")` fetches `Subscription` and `Plan` in a single SQL JOIN instead of two queries.
+- **Line 39:** `super().validate(attrs)` verifies email + password using Django's authentication backend AND calls `get_token()` (and updates `User.last_login` because `UPDATE_LAST_LOGIN=True`).
+- **Lines 42–46:** Rejects unverified users with `AuthenticationFailed(..., code="email_not_verified")` (HTTP 401). Notice: `super().validate()` actually minted tokens in memory before line 42 throws them away—still never returned to the client.
+- **Line 50:** Attaches `data["user"]` so frontends don't need a second `GET /users/me/` call immediately after logging in.
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| `JWT` still shows `"plan": "free"` right after upgrading to Pro | Claims are baked into the token when issued. | Refresh the token (or re-login) to get updated claims—remember access tokens expire after 15 minutes. |
-| Wondering why `apps/authentication/serializers.py:9` re-exports `CustomTokenObtainPairSerializer` | `config/settings/base.py:236` points `TOKEN_OBTAIN_SERIALIZER` to `apps.authentication.serializers.CustomTokenObtainPairSerializer`. | Removing that re-export would break SimpleJWT's dotted-path lookup. |
+|---|---|---|
+| A user upgrades to `pro` and their existing access token still says `"plan": "free"` | JWT claims are frozen at issuance time until the token refreshes or the user logs in again. | Wait for access token refresh (15 min) or re-login; never trust stale JWT `plan` claims for billing enforcement—query the DB! |
+| `account_disabled` error code never appears for an inactive user | Django's `ModelBackend.user_can_authenticate()` rejects `is_active=False` during `super().validate(attrs)` before line 40 runs. | Expect SimpleJWT's default 401 `no_active_account` error instead. |
+| Calling `EmailVerificationToken.objects.all()` returns already-used tokens | `_ActiveTokenManager` only filters when you explicitly call `.active()`. | Call `token_obj.is_valid()` or `.active()`. |
 
 ## Quiz
 
-1. Why does `EmailVerificationToken` store `token_hash` instead of the plaintext token sent in the email?
-2. What advantage and what trade-off come from putting `"plan"` inside the JWT payload?
-3. Why does `CustomTokenObtainPairSerializer.validate()` call `super().validate(attrs)` *before* checking `self.user.is_verified`?
+1. Why is `PASSWORD_RESET_TOKEN_TTL_HOURS` set to `1` while `EMAIL_VERIFICATION_TOKEN_TTL_HOURS` is `24`?
+2. Why does `UserSession` store `refresh_jti` instead of the full refresh token string?
+3. If a Pro subscription passes `expires_at` before the nightly expiry Celery task runs, what `"plan"` claim does `CustomTokenObtainPairSerializer.get_token()` embed?
 
 ---
 
-**Previous:** [4.2 · User Selectors, Services, and Endpoints](02-user-selectors-services-and-endpoints.md) · **Next:** [4.4 · Auth Services, Views, and Session Quirks](04-auth-services-views-and-session-quirks.md)
+**Previous:** [4.2 · User selectors, services, and endpoints](02-user-selectors-services-and-endpoints.md) · **Next:** [4.4 · Auth services, views, and session quirks](04-auth-services-views-and-session-quirks.md)
 
 <details><summary>Quiz answers</summary>
 
-1. If an attacker dumps the database, SHA-256 hashes cannot be reversed into clickable verification links. The plaintext only exists transiently in memory and inside the email sent to the user.
-2. Advantage: downstream services can read the user's plan without querying the database on every request. Trade-off: the claim can be slightly stale until the 15-minute access token is refreshed or re-issued after a plan change.
-3. `super().validate(attrs)` verifies the email/password first and attaches `self.user`. It also prevents revealing whether an email is unverified to someone who only guessed the email without knowing the password.
+1. A stolen password-reset link lets an attacker take over an account completely, so limiting it to 1 hour reduces exposure. Email verification just confirms ownership of an inbox during onboarding, where users may check mail later in the day.
+2. `jti` is only an identifier, not a credential. If the `auth_user_session` table leaked, an attacker could not use `refresh_jti` values to mint access tokens.
+3. `"pro"`! Line 32 only checks `status="active"` and does not check `expires_at > timezone.now()`, so it relies on the nightly expiry sweep flipping `status` to `"expired"`.
 
 </details>

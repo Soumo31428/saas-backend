@@ -1,15 +1,17 @@
-# Part 1 · Web, Django, and Security Foundations
+# Part 1 · Foundations From Basic Python
 
-**Time:** about 1 hr 15 min · **Before this:** [Part 0 · Orientation and Setup](../00-start-here/README.md)
+**Time:** about 60 minutes · **Before this:** [Part 0 · Start Here](../00-start-here/README.md)
 
-This part teaches only the backend concepts that `saas-backend-api` actually relies on—so you can read Django, DRF, authentication, and Celery code confidently with just basic Python.
+If you know basic Python (`def`, `class`, `dict`, `list`, `if`), this part bridges every missing concept before we open the configuration and app code. We only cover ideas this repository actually uses—nothing extra.
+
+## Lessons
 
 | # | Lesson | Focus |
-| --- | --- | --- |
-| 1.1 | [HTTP APIs, Status Codes, and JSON](01-http-apis-and-json.md) | Requests, responses, headers, status codes, JSON envelopes, OpenAPI docs |
-| 1.2 | [Django, DRF, and Layered Architecture](02-django-drf-and-layered-architecture.md) | ORM, migrations, middleware onion, `views → services → selectors → models` |
-| 1.3 | [Hashing, Tokens, and Background Jobs](03-hashing-tokens-and-background-jobs.md) | Argon2 vs SHA-256, JWTs vs API keys, Redis, Celery worker & beat |
+|---|---|---|
+| 1.1 | [HTTP APIs and JSON](01-http-apis-and-json.md) | Requests, responses, methods, headers, status codes, JSON envelopes, and URL versioning |
+| 1.2 | [Django, DRF, and layered architecture](02-django-drf-and-layers.md) | ORM models, migrations, serializers, views, middleware nesting, and `View -> Service -> Selector -> Model` |
+| 1.3 | [Security, tokens, and background jobs](03-security-tokens-and-async-jobs.md) | Argon2 vs SHA-256, constant-time compare, JWTs, API keys, UUIDs, atomic transactions, Redis, and Celery |
 
 ---
 
-Back to [Guide Home](../README.md) · Previous: [Part 0](../00-start-here/README.md) · Next part: [Part 2 · Config and Runtime](../02-config-and-runtime/README.md)
+**Previous part:** [Part 0 · Start Here](../00-start-here/README.md) · **Next part:** [Part 2 · Config and Runtime](../02-config-and-runtime/README.md)

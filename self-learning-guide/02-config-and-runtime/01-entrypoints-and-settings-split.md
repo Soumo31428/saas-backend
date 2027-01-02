@@ -1,61 +1,100 @@
-# 2.1 · Entry Points and Split Settings
+# 2.1 · Entrypoints and Settings Split
 
-**Time:** 25 min · **Before this:** [Part 2 Index](README.md) · **Part:** [Part 2](README.md)
+**Time:** 25 minutes · **Before this:** [Part 1 Index](../01-foundations/README.md) · **Part:** [Part 2](README.md)
 
 **You will learn:**
-- How `config/__init__.py`, `wsgi.py`, `asgi.py`, and `manage.py` boot the app
-- Why settings are split into `base.py`, `development.py`, `production.py`, and `test.py`
-- Key sections inside `config/settings/base.py` (apps, middleware, DB, cache, DRF, JWT, Celery, logging)
-- A real doc-vs-code mismatch on `CELERY_RESULT_BACKEND`
+- Every file that can start this application (`manage.py`, `wsgi.py`, `asgi.py`, `celery.py`).
+- Why `config/settings/` is split into `base.py`, `development.py`, `production.py`, and `test.py`.
+- Which environment variables configure the project (names and purposes only, no secrets).
+- Two subtle settings quirks: `CELERY_RESULT_BACKEND` and `MIDDLEWARE.insert()`.
 
 ## Read
 
-Instead of one giant settings file full of `if DEBUG: ... else: ...`, this project uses **inherited settings modules**:
+Think of `config/` as the main power switchboard for the project. Every way you start Django—the CLI (`manage.py`), the production web server (`wsgi.py`), the async entrypoint (`asgi.py`), or Celery (`celery.py`)—runs the **same codebase**, just pointing `DJANGO_SETTINGS_MODULE` at a different settings file.
 
-- `config/settings/base.py` — shared defaults for every environment.
-- `config/settings/development.py` — imports `*` from `base`, sets `DEBUG = True`, tries to add `debug_toolbar`, lowers `apps` log level to `DEBUG`.
-- `config/settings/production.py` — imports `*` from `base`, sets `DEBUG = False`, adds HTTPS/HSTS/cookie hardening, WhiteNoise static files, and optional Sentry (covered deeply in Lesson 7.2).
-- `config/settings/test.py` — supplies throwaway defaults *before* importing `base` so `pytest` runs without a `.env` file, switches to fast `MD5PasswordHasher`, eager Celery, in-memory email, `LocMemCache`, and **disables throttling**.
+> **How this repo uses settings**
+> - *Usually in small Django tutorials:* One big `settings.py` file with `DEBUG = True` hardcoded.
+> - *In this repo:* `config/settings/` splits into `base.py` (shared), `development.py` (debug + toolbar), `production.py` (HTTPS/HSTS/Sentry), and `test.py` (fast MD5 hashing + eager Celery + in-memory email/cache).
+> - *Why:* Production stays locked down by default (`DJANGO_DEBUG` defaults to `False`), and tests run without needing a `.env` file.
 
-### Four ways the project starts
+| Entrypoint | Default settings module | Used by |
+|---|---|---|
+| `manage.py` | `config.settings.development` | Local CLI commands (`runserver`, `migrate`, `seed_plans`, `createsuperuser`) |
+| `config/wsgi.py` | `config.settings.production` | Gunicorn in production (synchronous HTTP) |
+| `config/asgi.py` | `config.settings.production` | ASGI servers (async HTTP/WebSockets — present for completeness; not used by `start-prod.sh`) |
+| `config/celery.py` | `config.settings.development` | `celery -A config worker` and `celery -A config beat` |
+| `pytest.ini` | `config.settings.test` | `pytest` test suite |
 
-| Entry point | Default `DJANGO_SETTINGS_MODULE` | Used by |
-| --- | --- | --- |
-| `manage.py` | `config.settings.development` | Local CLI (`runserver`, `migrate`, `seed_plans`) |
-| `config/celery.py` | `config.settings.development` | Celery worker & beat |
-| `config/wsgi.py` | `config.settings.production` | Gunicorn (**WSGI** = synchronous Python web server interface) |
-| `config/asgi.py` | `config.settings.production` | Async servers (**ASGI** = async Python web server interface; defined but unused by `start-prod.sh`) |
+Where the analogy stops: Django settings are **plain Python modules** executed at import time. If an environment variable is missing and has no default (like `env("POSTGRES_DB")` in `base.py`), Python crashes immediately on import with `ImproperlyConfigured`—which is intentional ("fail fast").
 
-Notice `config/__init__.py` imports `celery_app` eagerly whenever Django loads `config`, ensuring `@shared_task` decorators bind to the right Celery instance at startup.
+### Environment variables (from `.env.example`, no secret values)
 
-### Key settings and one real mismatch
+| Group | Variable names | Purpose |
+|---|---|---|
+| Django core | `DJANGO_SETTINGS_MODULE`, `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DJANGO_ALLOWED_HOSTS` | Settings file, signing key, debug mode, accepted `Host` headers |
+| PostgreSQL | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` | Database connection |
+| Redis / Celery | `REDIS_URL`, `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` | Cache (`db 0`), Celery broker (`db 1`), and documented result backend (`db 2` — see quirk below!) |
+| JWT | `JWT_ACCESS_TOKEN_LIFETIME_MINUTES`, `JWT_REFRESH_TOKEN_LIFETIME_DAYS` | Token lifetimes (defaults: 15 min, 7 days) |
+| Email | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_USE_TLS`, `DEFAULT_FROM_EMAIL` | SMTP server (MailHog in dev, real SMTP in prod) |
+| App / CORS / Ops | `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, `SENTRY_DSN` | Verification/reset link base URL, allowed browser origins, Sentry DSN |
+| Host ports (Compose) | `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, `WEB_HOST_PORT`, `MAILHOG_SMTP_PORT`, `MAILHOG_UI_PORT` | Avoid port collisions on your host machine |
 
-- **CORS (`CORS_ALLOWED_ORIGINS`)**: tells browsers which frontend origins (like `http://localhost:3000`) are allowed to call this API with credentials.
-- **Token TTLs (Time To Live)**: `EMAIL_VERIFICATION_TOKEN_TTL_HOURS = 24` and `PASSWORD_RESET_TOKEN_TTL_HOURS = 1`.
-- **Cache fault-tolerance**: `IGNORE_EXCEPTIONS = True` and `DJANGO_REDIS_IGNORE_EXCEPTIONS = True` keep Redis hiccups from crashing the whole API.
-- **Doc-vs-code mismatch**: `README.md` and `.env.example` list `CELERY_RESULT_BACKEND=redis://redis:6379/2`, but `config/settings/base.py:271` hardcodes `CELERY_RESULT_BACKEND = "django-db"` (storing results in PostgreSQL via `django_celery_results`). The env var is ignored in dev/prod!
+### Subtle settings quirks to notice
+
+1. **`CELERY_RESULT_BACKEND` mismatch:** `.env.example` defines `CELERY_RESULT_BACKEND=redis://redis:6379/2`, **but** `config/settings/base.py` line 271 hardcodes `CELERY_RESULT_BACKEND = "django-db"` instead of calling `env("CELERY_RESULT_BACKEND")`! So in dev and prod, task results go to PostgreSQL (via `django_celery_results`), not Redis DB 2. Only `config/settings/test.py` overrides it in memory.
+2. **List mutation in `production.py` vs safe copy in `development.py`:** `development.py` builds a new list (`INSTALLED_APPS = INSTALLED_APPS + [...]`), whereas `production.py` calls `MIDDLEWARE.insert(1, ...)` directly on the list imported from `base.py` (works here because only one settings module loads per process, though copying is cleaner).
+3. **`config/settings/__init__.py`** is intentionally empty — it just makes `config/settings` a Python package.
 
 ## Do
 
-Working directory: **repository root**.
-
-1. Open `config/settings/base.py` and skim all section banners (`# ----`).
-2. Compare `config/settings/development.py` and `config/settings/test.py` (specifically noting why `test.py` sets env defaults *before* `from .base import *`).
-3. Verify the `CELERY_RESULT_BACKEND` mismatch with this read-only command:
+1. Open `manage.py`, `config/__init__.py`, `config/celery.py`, and `config/settings/base.py` in your editor to skim the full files alongside the excerpts below.
+2. Compare `.env.example` variable names with `config/settings/base.py` — check which variables use `env(...)` with a default versus without one.
+3. Optional read-only check of `CELERY_RESULT_BACKEND` across the repo (PowerShell):
 
 ```powershell
-Select-String -Path .env.example, config\settings\base.py, config\settings\test.py -Pattern "CELERY_RESULT_BACKEND"
+Select-String -Path config\settings\*.py,.env.example -Pattern "CELERY_RESULT_BACKEND"
 ```
 
 ## Check
 
-`Select-String` should show three lines: `.env.example` pointing to `redis://redis:6379/2`, `config/settings/base.py:271` hardcoding `"django-db"`, and `config/settings/test.py:37` setting `"cache+memory://"` (which `base.py` then overrides to `"django-db"` too—another subtle consequence of `from .base import *` running *after* line 37!).
-
-> **Good catch to verify:** Look closely at `config/settings/test.py:37` vs `line 42` (`from .base import *`)! Setting `os.environ.setdefault("CELERY_RESULT_BACKEND", "cache+memory://")` only changes the environment variable, and `base.py` ignores that env var and sets the Python constant `CELERY_RESULT_BACKEND = "django-db"`. Tests still pass because `CELERY_TASK_ALWAYS_EAGER = True` runs tasks inline without a separate backend worker.
+Your `Select-String` output (verified against the files we inspected) should show:
+- `.env.example`: `CELERY_RESULT_BACKEND=redis://redis:6379/2`
+- `config\settings\base.py`: `CELERY_RESULT_BACKEND = "django-db"`
+- `config\settings\test.py`: sets `os.environ.setdefault("CELERY_RESULT_BACKEND", "cache+memory://")` (which `base.py` ignores because `base.py` hardcodes `"django-db"`!).
 
 ## Line by line
 
-### Piece 1: `config/__init__.py` and `config/wsgi.py`
+### Piece 1 — `manage.py` (CLI entrypoint)
+
+<!-- source: manage.py:1-21 -->
+```python
+#!/usr/bin/env python
+"""Django management entrypoint."""
+from __future__ import annotations
+
+import os
+import sys
+
+
+def main() -> None:
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.development")
+    try:
+        from django.core.management import execute_from_command_line
+    except ImportError as exc:
+        raise ImportError(
+            "Couldn't import Django. Is it installed and on PYTHONPATH?"
+        ) from exc
+    execute_from_command_line(sys.argv)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+- **Line 10:** `os.environ.setdefault(...)` picks `config.settings.development` *only if* `DJANGO_SETTINGS_MODULE` is not already set. In production or CI, the env var overrides this cleanly.
+- **Line 17:** Passes `sys.argv` (e.g., `["manage.py", "migrate"]`) straight to Django's command dispatcher.
+
+### Piece 2 — `config/__init__.py` & `config/celery.py`
 
 <!-- source: config/__init__.py:1-4 -->
 ```python
@@ -64,6 +103,29 @@ from .celery import app as celery_app
 
 __all__ = ("celery_app",)
 ```
+
+- **Line 2:** Importing `celery_app` when Django loads `config` guarantees every `@shared_task` decorator across `apps/*/tasks.py` attaches to the configured Celery app immediately.
+
+<!-- source: config/celery.py:13-23 -->
+```python
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.development")
+
+app = Celery("saas_backend")
+app.config_from_object("django.conf:settings", namespace="CELERY")
+app.autodiscover_tasks()
+
+
+@app.task(bind=True, name="debug.ping")
+def ping(self) -> str:  # pragma: no cover - debugging helper
+    """Smoke-test task. Returns 'pong'."""
+    return "pong"
+```
+
+- **Line 15:** `namespace="CELERY"` tells Celery to read only Django settings starting with `CELERY_` (like `CELERY_BROKER_URL`).
+- **Line 16:** `autodiscover_tasks()` scans every app in `INSTALLED_APPS` for a `tasks.py` module automatically.
+- **Lines 19–22:** A simple smoke-test task (`debug.ping`) returning `"pong"` to verify worker connectivity.
+
+### Piece 3 — `config/wsgi.py` & `config/asgi.py`
 
 <!-- source: config/wsgi.py:1-10 -->
 ```python
@@ -79,12 +141,11 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.production")
 application = get_wsgi_application()
 ```
 
-- **`config/__init__.py:2-4`** · Exposing `celery_app` ensures Django loads `config/celery.py` early.
-- **`config/wsgi.py:8-10`** · Defaults to **production** settings so Gunicorn never accidentally boots with `DEBUG = True` if an env var is omitted.
+- **Lines 8–10:** Defaults to `config.settings.production` (safe default if Gunicorn starts without the env var!). `config/asgi.py` mirrors this with `get_asgi_application()`.
 
-### Piece 2: `config/settings/base.py` (environment loading)
+### Piece 4 — `config/settings/base.py` (env loading, DB, cache, Celery)
 
-<!-- source: config/settings/base.py:17-37 -->
+<!-- source: config/settings/base.py:17-31 -->
 ```python
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -101,61 +162,53 @@ env = environ.Env(
 env_file = BASE_DIR / ".env"
 if env_file.exists():
     environ.Env.read_env(str(env_file))
-
-# ---------------------------------------------------------------------------
-# Core
-# ---------------------------------------------------------------------------
-SECRET_KEY = env("DJANGO_SECRET_KEY")
-DEBUG = env("DJANGO_DEBUG")
 ```
 
-- **Line 17** · Climbs three folders from `config/settings/base.py` → `config/settings/` → `config/` → repository root (`BASE_DIR`).
-- **Lines 19–26** · Declares types and safe defaults (`DJANGO_DEBUG` defaults to `False`!).
-- **Lines 29–31** · Reads `.env` only if it exists on disk; real environment variables win over `.env`.
-- **Line 36** · Has **no default**: if `DJANGO_SECRET_KEY` is missing, Django refuses to boot immediately (fail-fast).
+- **Line 17:** Three `.parent` hops from `config/settings/base.py` reach the repository root (`saas-backend-api/`).
+- **Lines 19–26:** `django-environ` casts text env vars into Python `bool`, `list`, and `int`, defaulting `DJANGO_DEBUG` to `False` (fail-safe!).
+- **Lines 29–31:** Loads `.env` only if it exists on disk. Remember `.gitignore` keeps `.env` out of Git so real secrets never get committed.
 
-### Piece 3: `config/settings/base.py` (middleware order & apps)
-
-<!-- source: config/settings/base.py:69-98 -->
+<!-- source: config/settings/base.py:121-134 -->
 ```python
-LOCAL_APPS = [
-    "apps.common",
-    "apps.users",
-    "apps.authentication",
-    "apps.subscriptions",
-    "apps.api_keys",
-    "apps.analytics",
-    "apps.dashboard",
-]
-
-INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
-
-# ---------------------------------------------------------------------------
-# Middleware (order matters)
-# ---------------------------------------------------------------------------
-MIDDLEWARE = [
-    "django.middleware.security.SecurityMiddleware",
-    "corsheaders.middleware.CorsMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
-    "django.middleware.common.CommonMiddleware",
-    "django.middleware.csrf.CsrfViewMiddleware",
-    "django.contrib.auth.middleware.AuthenticationMiddleware",
-    "django.contrib.messages.middleware.MessageMiddleware",
-    "django.middleware.clickjacking.XFrameOptionsMiddleware",
-    # Custom middleware
-    "apps.common.middleware.RequestIDMiddleware",
-    "apps.common.middleware.RequestLoggingMiddleware",
-    "apps.analytics.middleware.RequestAnalyticsMiddleware",
-    "apps.subscriptions.middleware.SubscriptionContextMiddleware",
-]
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": env("POSTGRES_DB"),
+        "USER": env("POSTGRES_USER"),
+        "PASSWORD": env("POSTGRES_PASSWORD"),
+        "HOST": env("POSTGRES_HOST"),
+        "PORT": env("POSTGRES_PORT"),
+        "CONN_MAX_AGE": 60,
+        "OPTIONS": {
+            "connect_timeout": 5,
+        },
+    }
+}
 ```
 
-- **Line 86** · `CorsMiddleware` sits near the top so cross-origin headers are added even to early responses (like redirects or errors).
-- **Lines 94–97** · The four custom middlewares. Keep lines 95–97 bookmarked: `RequestLoggingMiddleware` wraps *outside* `RequestAnalyticsMiddleware` (causing `response_ms=0`), and `SubscriptionContextMiddleware` runs before DRF's JWT/API-key auth (causing `subscription_plan_slug` to stay `"free"` for stateless calls).
+- **Line 129:** `CONN_MAX_AGE: 60` keeps each PostgreSQL connection open for up to 60 seconds so Django reuses it across requests instead of opening a brand-new connection every time.
+- **Line 131:** `connect_timeout: 5` gives up after 5 seconds if PostgreSQL is unreachable, instead of hanging worker threads forever.
 
-### Piece 4: `config/settings/base.py` (DRF, JWT, Celery)
+<!-- source: config/settings/base.py:139-151 -->
+```python
+REDIS_URL = env("REDIS_URL")
+CACHES = {
+    "default": {
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": REDIS_URL,
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            "IGNORE_EXCEPTIONS": True,
+        },
+        "KEY_PREFIX": "saas",
+    }
+}
+DJANGO_REDIS_IGNORE_EXCEPTIONS = True
+```
 
-<!-- source: config/settings/base.py:190-237 -->
+- **Lines 146 & 151:** `IGNORE_EXCEPTIONS = True` keeps the API alive even if Redis briefly drops (throttling degrades open rather than crashing every endpoint with HTTP 500). Notice the trade-off: during a Redis outage, rate limiting stops blocking bursts.
+
+<!-- source: config/settings/base.py:190-220 -->
 ```python
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
@@ -188,29 +241,11 @@ REST_FRAMEWORK = {
     "DEFAULT_VERSION": "v1",
     "ALLOWED_VERSIONS": ["v1"],
 }
-
-# ---------------------------------------------------------------------------
-# JWT
-# ---------------------------------------------------------------------------
-SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=env("JWT_ACCESS_TOKEN_LIFETIME_MINUTES")),
-    "REFRESH_TOKEN_LIFETIME": timedelta(days=env("JWT_REFRESH_TOKEN_LIFETIME_DAYS")),
-    "ROTATE_REFRESH_TOKENS": True,
-    "BLACKLIST_AFTER_ROTATION": True,
-    "UPDATE_LAST_LOGIN": True,
-    "ALGORITHM": "HS256",
-    "SIGNING_KEY": SECRET_KEY,
-    "AUTH_HEADER_TYPES": ("Bearer",),
-    "USER_ID_FIELD": "id",
-    "USER_ID_CLAIM": "user_id",
-    "TOKEN_OBTAIN_SERIALIZER": "apps.authentication.serializers.CustomTokenObtainPairSerializer",
-}
 ```
 
-- **Lines 191–197** · Secure by default! Every DRF view requires authentication (`IsAuthenticated`) and accepts either JWT or API key unless the view explicitly opts out (like `LoginView` or `PlanListView`).
-- **Lines 198–207** · Throttle classes and per-minute rates (`30/min` anonymous, `60/600/6000` per plan).
-- **Line 216** · Wires every DRF error into our JSON error envelope.
-- **Lines 227–236** · Enables refresh rotation + blacklist, updates `last_login` on JWT issue, signs with `HS256` using `SECRET_KEY`, and plugs in `CustomTokenObtainPairSerializer`.
+- **Lines 192–195:** Every endpoint accepts **JWT** first, then falls back to **API key** if no Bearer token is present (unless the view overrides `authentication_classes`).
+- **Lines 196–198:** **Secure by default** — every view requires authentication unless it explicitly sets `permission_classes = [AllowAny]` (or `[]`).
+- **Lines 203–208:** Rate-limit buckets used by `PlanScopedUserThrottle` and `AnonRateThrottle`.
 
 <!-- source: config/settings/base.py:270-279 -->
 ```python
@@ -226,11 +261,30 @@ CELERY_TASK_SOFT_TIME_LIMIT = 4 * 60
 CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
 ```
 
-- **Line 271** · Hardcodes `"django-db"` instead of reading `env("CELERY_RESULT_BACKEND")`—the mismatch we verified above!
-- **Lines 274–276** · Uses JSON serialization instead of Python's `pickle` (safer against untrusted-data attacks).
-- **Lines 277–278** · Gives tasks a 4-minute soft warning limit and a 5-minute hard kill limit so stuck jobs do not hang workers forever.
+- **Line 271:** Hardcoded `"django-db"` ignores `CELERY_RESULT_BACKEND` from `.env.example`!
+- **Lines 274–276:** Only JSON task payloads are allowed (safer than Python `pickle`, which can execute arbitrary code if a broker is compromised).
+- **Lines 277–278:** Tasks get a 4-minute soft warning (`SoftTimeLimitExceeded`) and are hard-killed at 5 minutes so one stuck job can never freeze a worker forever.
 
-### Piece 5: `config/settings/development.py` and `config/settings/test.py`
+<!-- source: config/settings/base.py:264-265 -->
+```python
+CORS_ALLOWED_ORIGINS = env("CORS_ALLOWED_ORIGINS")
+CORS_ALLOW_CREDENTIALS = True
+```
+
+<!-- source: config/settings/base.py:344-348 -->
+```python
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_BROWSER_XSS_FILTER = True
+X_FRAME_OPTIONS = "DENY"
+SESSION_COOKIE_HTTPONLY = True
+CSRF_COOKIE_HTTPONLY = True
+```
+
+- **Lines 264–265:** Allows only the listed frontend URLs to call the API from a browser, and `CORS_ALLOW_CREDENTIALS = True` lets browsers include cookies or auth headers on those requests.
+- **Lines 344–346:** Stops browsers from guessing file types (`nosniff`), turns on legacy browser XSS filtering, and blocks embedding pages inside iframes (`DENY` — stops clickjacking).
+- **Lines 347–348:** `HTTPONLY = True` keeps JavaScript from reading session or CSRF cookies.
+
+### Piece 5 — `development.py` & `test.py` highlights
 
 <!-- source: config/settings/development.py:1-20 -->
 ```python
@@ -256,31 +310,40 @@ except ImportError:
 LOGGING["loggers"]["apps"]["level"] = "DEBUG"  # type: ignore[index]  # noqa: F405
 ```
 
-- **Lines 10–17** · Gracefully enables Django Debug Toolbar only when installed. Notice `INSTALLED_APPS = INSTALLED_APPS + [...]` creates a new list instead of mutating `base.INSTALLED_APPS`.
-- **Note on `config/settings/test.py`**: Before importing `base.py`, `test.py` populates throwaway defaults (via `os.environ.setdefault`) for `DJANGO_SECRET_KEY`, PostgreSQL connection variables, Redis, Celery, and email so `pytest` works without a `.env` file. After importing `base.py`, lines 44–64 set `DEBUG = False`, `MD5PasswordHasher` (fast tests), `CELERY_TASK_ALWAYS_EAGER = True`, `locmem.EmailBackend`, empty `DEFAULT_THROTTLE_CLASSES = ()`, and `LocMemCache` (even though its inline comment calls it a "dummy cache").
+- **Lines 10–17:** Wraps `debug_toolbar` in `try/except ImportError`, so dev settings still work if dev-only packages aren't installed.
+- **Line 20:** Turns `apps.*` loggers up to `DEBUG` while keeping Django core quiet at `INFO`.
+
+`config/settings/test.py` (we avoid quoting its throwaway env default lines directly — open the file yourself to inspect lines 23–40!) does five smart things before/after importing `base`:
+1. Loads `.env` first if present (lines 23–25), so a developer's custom Postgres port wins.
+2. Uses `os.environ.setdefault(...)` for every required setting (lines 29–40) so CI and fresh clones can run `pytest` without a `.env` file.
+3. Switches `PASSWORD_HASHERS` to fast `MD5PasswordHasher` (line 47) so tests creating dozens of users don't wait on slow Argon2.
+4. Enables `CELERY_TASK_ALWAYS_EAGER = True` and `CELERY_TASK_EAGER_PROPAGATES = True` (lines 50–51), plus in-memory email (`locmem.EmailBackend`, line 54) and `LocMemCache` (lines 60–64).
+5. Clears `REST_FRAMEWORK["DEFAULT_THROTTLE_CLASSES"] = ()` (line 57) so tests never trip rate limits.
+
+*(We cover `config/settings/production.py` in detail in Part 7.2 alongside Nginx and Gunicorn.)*
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| `ImproperlyConfigured` mentioning `DJANGO_SECRET_KEY` or `POSTGRES_DB` | You imported `config.settings.development` without a `.env` file or env vars. | Copy `.env.example` to `.env`, or run tests with `config.settings.test`. |
-| Confused why `BASE_DIR` uses `.parent.parent.parent` | `Path(__file__).resolve()` points to the *file* `base.py`, not its folder. | Count upward: `.parent` = `settings/`, second = `config/`, third = repo root. |
-| Wondering why `AUTH_USER_MODEL = "users.User"` is set in `base.py:41` | Django defaults to `auth.User`; this project swaps in its custom email-keyed UUID model (`apps/users/models.py`). | Never change `AUTH_USER_MODEL` after initial migrations on a live DB. |
+|---|---|---|
+| `ImproperlyConfigured: Set the POSTGRES_DB environment variable` | You ran `manage.py` with `development` settings without creating `.env` or exporting variables. | Copy `.env.example` to `.env` (for local runs, set `POSTGRES_HOST=localhost`). |
+| Celery results don't appear in Redis DB 2 | `config/settings/base.py:271` hardcodes `CELERY_RESULT_BACKEND = "django-db"`. | Check the `django_celery_results` tables in Django Admin instead, or note this as a known config mismatch. |
+| Tests pass even though Redis isn't running | `test.py` swaps cache to `LocMemCache` and `CELERY_TASK_ALWAYS_EAGER = True`. | Remember: passing `pytest` does **not** test real Redis connectivity or real Celery worker serialization. |
 
 ## Quiz
 
-1. Why does `config/settings/base.py:20` default `DJANGO_DEBUG` to `False` instead of `True`?
-2. What happens to `CELERY_RESULT_BACKEND` when you set it in `.env` or in `config/settings/test.py:37`?
-3. Why is `pytest`'s `config/settings/test.py` able to disable throttling and speed up password hashing without affecting production?
+1. Why does `config/settings/test.py` call `os.environ.setdefault(...)` *before* `from .base import *` instead of after?
+2. Why does `config/settings/base.py` set `CELERY_ACCEPT_CONTENT = ["json"]`?
+3. What happens if `REDIS_URL` is temporarily unreachable while serving an API request in production?
 
 ---
 
-**Previous:** [Part 2 Index](README.md) · **Next:** [2.2 · Root URLs and OpenAPI Docs](02-root-urls-and-openapi.md)
+**Previous:** [Part 2 Index](README.md) · **Next:** [2.2 · Root URLs and OpenAPI docs](02-root-urls-and-openapi.md)
 
 <details><summary>Quiz answers</summary>
 
-1. Fail-safe default: if an environment variable is accidentally missing in production, Django stays in non-debug mode instead of leaking stack traces and internal settings to attackers. `development.py` explicitly overrides `DEBUG = True`.
-2. `config/settings/base.py:271` hardcodes `CELERY_RESULT_BACKEND = "django-db"`, ignoring the environment variable in both dev/prod and after `test.py` imports `from .base import *`.
-3. `pytest.ini` selects `DJANGO_SETTINGS_MODULE = config.settings.test`, while `config/wsgi.py` and `docker-compose.prod.yml` select `config.settings.production`. Settings overrides in `test.py` never load in production.
+1. `base.py` calls `env("...")` at import time. If those variables aren't set *before* `from .base import *`, Python crashes with `ImproperlyConfigured` before reaching the rest of `test.py`.
+2. JSON accepts only simple data (strings, numbers, lists, dicts, booleans, null). Allowing `pickle` risks arbitrary code execution if anyone injects a malicious message into the Redis broker.
+3. Because `IGNORE_EXCEPTIONS = True` (and `DJANGO_REDIS_IGNORE_EXCEPTIONS = True`), cache errors are swallowed rather than raising HTTP 500 — keeping the API online, though rate limiting temporarily stops enforcing limits.
 
 </details>

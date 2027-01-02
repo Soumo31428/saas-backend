@@ -1,61 +1,42 @@
 # 2.2 · Root URLs and OpenAPI Docs
 
-**Time:** 20 min · **Before this:** [2.1 · Entry Points and Split Settings](01-entrypoints-and-settings-split.md) · **Part:** [Part 2](README.md)
+**Time:** 20 minutes · **Before this:** [2.1 · Entrypoints and settings split](01-entrypoints-and-settings-split.md) · **Part:** [Part 2](README.md)
 
 **You will learn:**
-- How Django matches an incoming URL path from `config/urls.py` down to an app's `urls.py`
-- Why `/health/` is plain Django instead of DRF
-- How `/api/v1/` versioning and OpenAPI schema/Swagger/Redoc endpoints are wired
+- How Django dispatches incoming paths starting from `config/urls.py`.
+- How all five API app routers mount under `/api/v1/`.
+- How `/health/`, `/admin/`, `/api/schema/`, `/api/docs/`, and `/api/redoc/` work.
 
 ## Read
 
-`config/urls.py` is the front-desk receptionist of the entire backend. When a request like `POST /api/v1/api-keys/1234.../rotate/` arrives, Django walks `urlpatterns` from top to bottom and stops at the first matching prefix, strips that prefix, and hands the remaining path to the next app's `urls.py`:
+Think of `config/urls.py` as the **switchboard operator** at the front door. Every single HTTP request checks this list from top to bottom and stops at the first matching pattern. The remaining part of the path is then handed off to the included app's `urls.py`.
 
-```text
-/api/v1/api-keys/1234.../rotate/
-   |
-   +-- matches "api/v1/"      (config/urls.py)
-   +-- matches "api-keys/"    (api_v1_patterns)
-   +-- matches "<uuid>/rotate/" (apps/api_keys/urls.py -> APIKeyRotateView)
-```
+For example, when someone hits `POST /api/v1/api-keys/<uuid>/rotate/`:
+1. `config/urls.py` strips `api/v1/` and enters `api_v1_patterns`.
+2. `api_v1_patterns` strips `api-keys/` and includes `apps.api_keys.urls`.
+3. `apps/api_keys/urls.py` matches `<uuid:key_id>/rotate/` and calls `APIKeyRotateView`.
 
-### Route groups at the root
+### OpenAPI 3 (Swagger UI & Redoc)
 
-| URL prefix | Destination | Auth required? |
-| --- | --- | --- |
-| `/admin/` | Built-in Django admin site | Django staff session login |
-| `/health/` | `health()` returning `{"status": "ok"}` | No (**health check / liveness probe**) |
-| `/api/v1/auth/` | `apps/authentication/urls.py` | Mixed (per view) |
-| `/api/v1/users/` | `apps/users/urls.py` | Yes |
-| `/api/v1/subscriptions/` | `apps/subscriptions/urls.py` | Public plans; others require auth |
-| `/api/v1/api-keys/` | `apps/api_keys/urls.py` | Yes |
-| `/api/v1/dashboard/` | `apps/dashboard/urls.py` | Yes (system routes require staff/admin) |
-| `/api/schema/` | Raw OpenAPI 3 schema YAML/JSON | Default DRF settings (check live!) |
-| `/api/docs/` | Interactive Swagger UI reading `/api/schema/` | Browser UI |
-| `/api/redoc/` | Redoc documentation reading `/api/schema/` | Browser UI |
-| `/__debug__/` | Django Debug Toolbar (only if `DEBUG=True` and installed) | Dev only |
+**OpenAPI** is a standard JSON/YAML blueprint describing every endpoint, request body, response field, and auth header. `drf-spectacular` inspects DRF views, serializers, and `@extend_schema(...)` decorators to **generate** this schema automatically at `/api/schema/`, then renders two interactive browser views:
+- **Swagger UI** (`/api/docs/`) — lets you click "Try it out" in the browser (see `docs/screenshots/api-docs-swagger.png`).
+- **Redoc** (`/api/redoc/`) — clean reading documentation with sample payloads (see `docs/screenshots/api-redoc.png`).
 
-Wait—look at `/health/`: it uses plain `JsonResponse({"status": "ok"})` instead of a DRF `APIView`, so load balancers can probe it fast with zero auth, zero throttling, and zero analytics logging (remember `RequestLoggingMiddleware` skips `/health` too!).
-
-Also note: `apps/common/` and `apps/analytics/` are **not** listed in `api_v1_patterns`. `apps/common/` provides shared utilities, and `apps/analytics/` is read through `apps/dashboard/urls.py`.
+Note the important difference: `/api/schema/`, `/api/docs/`, and `/api/redoc/` live under `/api/`, **not** `/api/v1/`. Keep that in mind for Part 6 when we read `RequestAnalyticsMiddleware`!
 
 ## Do
 
-1. Open `config/urls.py` and trace which file handles each of these three URLs:
-   - `GET /api/v1/subscriptions/plans/`
-   - `POST /api/v1/auth/verify-email/`
-   - `GET /api/v1/dashboard/system/overview/`
-2. Run a quick read-only search to confirm every app that defines a `urls.py`:
-
-```powershell
-Get-ChildItem apps -Recurse -Filter urls.py | Select-Object -ExpandProperty FullName
-```
+1. Open `config/urls.py` (only 49 lines) and trace where each of the 7 apps goes:
+   - Which 5 apps have routes in `api_v1_patterns`?
+   - Which 2 apps do **not** have a `urls.py`?
+2. Open `docs/screenshots/api-docs-swagger.png` and `docs/screenshots/api-redoc.png` in your editor/viewer to preview the generated OpenAPI UI without needing Docker running.
 
 ## Check
 
-- Only **5** apps have a `urls.py`: `api_keys`, `authentication`, `dashboard`, `subscriptions`, and `users`.
-- `apps/common/` and `apps/analytics/` have no `urls.py`.
-- Note for when you run the server later: `SPECTACULAR_SETTINGS` in `config/settings/base.py:242-258` configures `BearerAuth` and `APIKeyAuth`, and `apps/api_keys/schema.py` registers `APIKeyAuthentication` with `drf-spectacular`.
+You should verify:
+- Five apps are routed: `authentication`, `users`, `subscriptions`, `api_keys`, `dashboard`.
+- Two apps have no `urls.py`: `common` (shared utilities) and `analytics` (middleware + models + selectors + tasks, displayed through `dashboard`).
+- `health()` sits outside `/api/v1/` so load balancers can ping `/health/` without auth or analytics logging.
 
 ## Line by line
 
@@ -112,34 +93,34 @@ if settings.DEBUG:
         pass
 ```
 
-- **Lines 19–21** · `_request` has a leading underscore to show the parameter is required by Django but intentionally unused. Returns `{"status": "ok"}` with HTTP `200`—notice it does *not* ping PostgreSQL or Redis, so it is strictly a *liveness* probe (process is alive), not a *readiness* probe.
-- **Lines 24–30** · Groups all five API apps under `api_v1_patterns`. Later, a `/api/v2/` can be added beside it without breaking existing v1 clients!
-- **Line 36** · Mounts `api_v1_patterns` under `api/v1/` with namespace `"v1"`, so Django's `reverse("v1:users:me")` builds `/api/v1/users/me/`.
-- **Lines 38–40** · Exposes the OpenAPI schema and both documentation UIs. Note that they live at `/api/...`, **not** `/api/v1/...`.
-- **Lines 42–48** · Adds `/__debug__/` only when `settings.DEBUG` is `True` and `debug_toolbar` is installed—matching `config/settings/development.py`.
+- **Lines 19–21:** `health()` is a plain Django view (not DRF!). Why? It skips DRF auth, permissions, throttling, and serialization overhead so Kubernetes/Nginx liveness probes get an instant `{"status": "ok"}`. Notice the trade-off: it checks only that the Python web process is alive—it does **not** ping PostgreSQL or Redis!
+- **Lines 24–30:** Groups all versioned API routes into `api_v1_patterns`, keeping `urlpatterns` tidy.
+- **Line 36:** `include((api_v1_patterns, "v1"), namespace="v1")` registers the `v1` URL namespace so reverse lookups like `reverse("v1:users:me")` work unambiguously when `v2` is added later.
+- **Lines 38–40:** `SpectacularSwaggerView` and `SpectacularRedocView` fetch the OpenAPI JSON/YAML from the named URL `"schema"`.
+- **Lines 43–49:** Mounts Django Debug Toolbar only when `DEBUG` is `True` and the optional package is installed.
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| Requesting `/api/v1/users` (no trailing slash) fails or redirects | Django URL patterns here all end with `/`. | Always include the trailing slash (`/api/v1/users/`). |
-| Expecting `/api/v1/docs/` instead of `/api/docs/` | OpenAPI docs are mounted directly at `/api/schema/`, `/api/docs/`, and `/api/redoc/`. | Check `config/urls.py:38-40`. (Analytics middleware actually has a dead check for `/api/v1/.../docs/`—we will see it in Lesson 6.1.) |
-| Wondering why `health()` skips database checks | A liveness probe checks whether the Python server responds at all; adding heavy DB checks can trigger restart loops during brief DB blips. | If you ever need a DB readiness probe, add a separate endpoint rather than slowing down `/health/`. |
+|---|---|---|
+| A plain HTML 404 page on `/api/v1/does-not-exist/` instead of JSON `{"error": ...}` | Django's URL resolver failed before reaching any DRF view, so DRF's `custom_exception_handler` never ran. | Check the exact path against `config/urls.py` and the app's `urls.py` (including trailing slash `/`). |
+| Missing `/__debug__/` routes | `DEBUG` is `False` (production/test) or `django-debug-toolbar` isn't installed. | Only expected in development with `requirements/development.txt`. |
+| Swagger "Authorize" button missing `X-API-Key` | `SPECTACULAR_SETTINGS["APPEND_COMPONENTS"]` or `apps/api_keys/schema.py` wasn't loaded. | Check `config/settings/base.py:242-257` and `apps/api_keys/apps.py`. |
 
 ## Quiz
 
-1. Why is `api_v1_patterns` wrapped in `path("api/v1/", ...)` instead of putting `auth/`, `users/`, etc., directly at `/`?
-2. Which two apps inside `apps/` do **not** have a `urls.py`, and where is their functionality reached?
-3. What does `health()` check—and what does it *not* check?
+1. Why is `health()` written as a plain Django function returning `JsonResponse` instead of a DRF `APIView`?
+2. If PostgreSQL crashes while Gunicorn keeps running, what does `GET /health/` still return? Why?
+3. What URL prefix triggers `apps.api_keys.urls`, and why doesn't `apps/analytics` appear in `config/urls.py`?
 
 ---
 
-**Previous:** [2.1 · Entry Points and Split Settings](01-entrypoints-and-settings-split.md) · **Next:** [2.3 · Docker, Requirements, and Startup Scripts](03-docker-scripts-and-local-run.md)
+**Previous:** [2.1 · Entrypoints and settings split](01-entrypoints-and-settings-split.md) · **Next:** [2.3 · Docker, scripts, Makefile, and local run](03-docker-scripts-and-local-run.md)
 
 <details><summary>Quiz answers</summary>
 
-1. Grouping routes under `/api/v1/` versions the API cleanly, avoids clashing with `/admin/`, `/health/`, and `/api/docs/`, and lets future breaking changes ship under `/api/v2/`.
-2. `apps/common/` (imported as shared helpers/middleware across apps) and `apps/analytics/` (written by middleware and read through `apps/dashboard/views.py`).
-3. It checks only that Django can receive an HTTP request and return `{"status": "ok"}`. It does **not** check PostgreSQL, Redis, or Celery worker connectivity.
+1. It avoids DRF authentication, permissions (`IsAuthenticated` default!), throttling, and schema processing, keeping the liveness probe ultra-fast and public.
+2. It still returns HTTP 200 `{"status": "ok"}`, because `health()` never queries PostgreSQL or Redis—it only proves the web server process is responding.
+3. `/api/v1/api-keys/`. `apps/analytics` exposes no direct endpoints of its own; its middleware records traffic silently, and `apps/dashboard` serves its aggregated queries.
 
 </details>

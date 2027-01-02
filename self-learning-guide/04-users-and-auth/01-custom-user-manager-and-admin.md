@@ -1,58 +1,51 @@
-# 4.1 · Custom User, Manager, Signals, and Admin
+# 4.1 · Custom User, Manager, and Admin
 
-**Time:** 30 min · **Before this:** [Part 4 Index](README.md) · **Part:** [Part 4](README.md)
+**Time:** 25 minutes · **Before this:** [Part 3 Index](../03-common-building-blocks/README.md) · **Part:** [Part 4](README.md)
 
 **You will learn:**
-- Why SaaS apps replace Django's default username-based user model with an email-keyed UUID `User`
-- How `UserManager` normalizes emails, hashes passwords, and creates superusers
-- How `admin.py` exposes `User` safely in Django admin and why `signals.py` exists as a placeholder
+- Why Django projects replace the built-in `username`-based user with a custom `User` model right from migration 0001.
+- How `User`, `UserManager`, and `UserRole` work together.
+- Why `is_staff` and `role` are separate fields (and how `UserAdmin` exposes them).
+- What `apps/users/signals.py` does today (spoiler: reserved placeholder).
 
 ## Read
 
-Django ships with a built-in user table that uses a `username` column and sequential integer IDs (`1, 2, 3`). Most SaaS products prefer logging in with an **email address** and hiding user counts behind **UUIDs**. That is why `config/settings/base.py:41` sets `AUTH_USER_MODEL = "users.User"`.
+Django's default `User` expects a `username` and uses an integer ID (`1, 2, 3...`). Most SaaS apps want **email login** and **UUID primary keys**. That is why `config/settings/base.py:41` sets:
 
-`User` inherits from **three** classes at once:
+```python
+AUTH_USER_MODEL = "users.User"
+```
 
-1. `AbstractBaseUser` — gives password hashing (`set_password`, `check_password`), `password` field, and `last_login`.
-2. `PermissionsMixin` — gives `is_superuser`, `groups`, and `user_permissions` (used by Django admin).
-3. `BaseModel` (`apps/common/models.py`) — gives UUID `id`, `created_at`, and `updated_at`.
+Every other app references `settings.AUTH_USER_MODEL` instead of importing `User` directly—like writing "use whatever ID card the building picked" instead of hardcoding one brand.
 
-To create users cleanly via `User.objects.create_user(...)` and `manage.py createsuperuser`, Django delegates to a custom **manager** (`UserManager`). Notice `UserManager` defines `role="customer"`, `is_staff=False`, `is_verified=False` for regular users (wait: `is_verified` defaults to `False` on the model field) and `role="admin"`, `is_staff=True`, `is_superuser=True`, `is_verified=True` for superusers!
+Where the analogy stops: changing `AUTH_USER_MODEL` *after* running initial migrations in production is famously painful in Django, which is why this repo defines `users.User` before anything else (`apps/users/migrations/0001_initial.py`).
 
-Meanwhile, `apps/users/signals.py` is currently just a reserved 5-line stub imported by `UsersConfig.ready()`—Django **signals** are event hooks (like "run this function whenever a `User` is saved"), left ready for future features such as audit logging.
+### Two separate concepts: Django Admin access vs API role
+
+- `is_staff` / `is_superuser` — used by Django's built-in `/admin/` site.
+- `role` (`"admin"`, `"staff"`, `"customer"`) — used by this API's RBAC classes (`IsAdmin`, `IsStaffOrAbove`).
+
+`UserManager.create_superuser()` sets **both** (`role="admin"`, `is_staff=True`, `is_superuser=True`, `is_verified=True`).
 
 ## Do
 
-1. Read `apps/users/models.py` and `apps/users/managers.py` below.
-2. Open `apps/users/admin.py` and note which fields are marked `readonly_fields` (especially `id`, timestamps) and how `add_fieldsets` separates user creation from editing.
-3. Also open `apps/users/signals.py` (just 5 lines) to confirm it registers no active handlers yet.
+1. Open `apps/users/models.py`, `apps/users/managers.py`, `apps/users/admin.py`, `apps/users/apps.py`, and `apps/users/signals.py`.
+2. Check how `apps/users/apps.py` imports `signals` inside `ready()`.
+3. Notice `apps/users/migrations/0001_initial.py` exists (created from these models).
 
 ## Check
 
-You can trace the difference between:
-- `role` (`"customer"`, `"staff"`, `"admin"` — drives DRF's `IsAdmin` / `IsStaffOrAbove`)
-- `is_staff` (boolean — drives access to Django's `/admin/` web UI!)
-- `is_superuser` (boolean — grants all Django admin permissions)
-- `is_verified` (boolean — gates JWT login!)
+Verify in the files you opened:
+- `User` inherits from three classes: `AbstractBaseUser`, `PermissionsMixin`, and `BaseModel`.
+- `USERNAME_FIELD = "email"` and `REQUIRED_FIELDS = []`, so `createsuperuser` prompts only for email and password.
+- `signals.py` contains only a docstring and comments (no active `@receiver` signal handlers yet).
 
 ## Line by line
 
-### Piece 1: `apps/users/models.py`
+### Piece 1 — `apps/users/models.py`
 
-<!-- source: apps/users/models.py:1-61 -->
+<!-- source: apps/users/models.py:13-61 -->
 ```python
-"""Custom User model: email-keyed, UUID PK, role-aware."""
-from __future__ import annotations
-
-from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin
-from django.db import models
-from django.utils import timezone
-
-from apps.common.models import BaseModel
-
-from .managers import UserManager
-
-
 class UserRole(models.TextChoices):
     ADMIN = "admin", "Admin"
     STAFF = "staff", "Staff"
@@ -104,24 +97,16 @@ class User(AbstractBaseUser, PermissionsMixin, BaseModel):
         self.save(update_fields=["last_login_at", "updated_at"])
 ```
 
-- **Lines 13–16** · `TextChoices` gives named constants (`UserRole.ADMIN`) backed by readable DB strings (`"admin"`).
-- **Line 28** · `unique=True` enforces uniqueness inside PostgreSQL itself (not just Python), preventing race-condition duplicate emails.
-- **Lines 41–42** · Tells Django `email` is the login identifier (`USERNAME_FIELD`) and `createsuperuser` should ask for no extra required fields beyond email and password.
-- **Lines 47–49** · Composite index on `("role", "is_active")` speeds up queries filtering active admins/staff.
-- **Lines 58–61** · `update_fields=["last_login_at", "updated_at"]` updates only those two columns instead of rewriting the whole row (and includes `"updated_at"` explicitly because `auto_now` only fires on listed fields!).
+- **Lines 13–16:** `models.TextChoices` gives safe string enum values (`"admin"`, `"staff"`, `"customer"`) plus human labels for Django Admin dropdowns.
+- **Line 19:** `AbstractBaseUser` supplies `password`, `last_login`, hashing (`set_password`/`check_password`). `PermissionsMixin` supplies `is_superuser`, `groups`, `user_permissions`. `BaseModel` supplies UUID `id`, `created_at`, `updated_at`.
+- **Line 28:** `unique=True` enforces one account per email at the PostgreSQL level (important even when `create_user` checks first, in case two requests race!).
+- **Line 37:** Notice `User` has **both** `last_login` (from `AbstractBaseUser`, updated by SimpleJWT's `UPDATE_LAST_LOGIN=True`) **and** `last_login_at` (updated explicitly by `mark_logged_in()` in `LoginView`).
+- **Lines 58–61:** `update_fields=["last_login_at", "updated_at"]` writes only those two columns instead of overwriting concurrent updates to other columns like `first_name`.
 
-### Piece 2: `apps/users/managers.py`
+### Piece 2 — `apps/users/managers.py`
 
-<!-- source: apps/users/managers.py:1-39 -->
+<!-- source: apps/users/managers.py:9-39 -->
 ```python
-"""Custom manager for the email-keyed User model."""
-from __future__ import annotations
-
-from typing import Any
-
-from django.contrib.auth.base_user import BaseUserManager
-
-
 class UserManager(BaseUserManager):
     """Manager that uses email instead of username."""
 
@@ -155,31 +140,75 @@ class UserManager(BaseUserManager):
         return self._create_user(email, password, **extra)
 ```
 
-- **Line 17** · `self.normalize_email(email).lower()` lowercases both the domain (Django's helper) and the local part (`.lower()`), so `Alice@EXAMPLE.com` and `alice@example.com` collapse cleanly.
-- **Line 19** · `user.set_password(password)` hashes the password using Argon2 (the first entry in `PASSWORD_HASHERS`). Never assign `user.password = raw_password` directly!
-- **Lines 35–38** · Explicit safety guards ensuring nobody can accidentally create a superuser without `is_staff=True` and `is_superuser=True`.
+- **Line 17:** `.lower()` normalizes the entire email (Django's built-in `normalize_email` only lowercases the domain part after `@`, so `.lower()` ensures `Ada@Example.com` and `ada@example.com` don't create duplicates!).
+- **Line 19:** `set_password()` hashes the password with Argon2 (from `PASSWORD_HASHERS`). Never assign `user.password = password` directly—that would store plaintext!
+- **Lines 30–34:** Superusers default to `is_verified=True` and `role="admin"` so they can immediately log in to both `/admin/` and staff API endpoints.
+
+### Piece 3 — `apps/users/admin.py` & `apps/users/apps.py`
+
+<!-- source: apps/users/admin.py:10-32 -->
+```python
+@admin.register(User)
+class UserAdmin(DjangoUserAdmin):
+    list_display = ("email", "role", "is_active", "is_verified", "created_at")
+    list_filter = ("role", "is_active", "is_verified")
+    search_fields = ("email", "first_name", "last_name")
+    ordering = ("-created_at",)
+    readonly_fields = ("id", "created_at", "updated_at", "last_login_at", "last_login")
+    fieldsets = (
+        (None, {"fields": ("id", "email", "password")}),
+        ("Personal", {"fields": ("first_name", "last_name")}),
+        ("Role & status", {"fields": ("role", "is_active", "is_verified", "is_staff", "is_superuser")}),
+        ("Permissions", {"fields": ("groups", "user_permissions")}),
+        ("Timestamps", {"fields": ("created_at", "updated_at", "last_login_at", "last_login")}),
+    )
+    add_fieldsets = (
+        (
+            None,
+            {
+                "classes": ("wide",),
+                "fields": ("email", "password1", "password2", "role", "is_active", "is_verified"),
+            },
+        ),
+    )
+```
+
+- **Lines 17–32:** Overrides `fieldsets`, `add_fieldsets`, and `ordering` because Django's built-in `DjangoUserAdmin` expects a `username` column that no longer exists!
+
+<!-- source: apps/users/apps.py:4-9 -->
+```python
+class UsersConfig(AppConfig):
+    name = "apps.users"
+    verbose_name = "Users"
+
+    def ready(self) -> None:  # pragma: no cover
+        from . import signals  # noqa: F401
+```
+
+- **Lines 8–9:** Imports `apps/users/signals.py` on startup so future `@receiver` decorators register automatically.
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| Setting `user.role = "admin"` still denies access to `/admin/` | `/admin/` checks `is_staff`, whereas DRF `IsStaffOrAbove` checks `role`. | Keep both flags aligned when creating staff/admin accounts (`create_superuser` sets both). |
-| Calling `User.objects.create(email=..., password="abc")` fails login | `.create()` bypasses `UserManager._create_user`, storing `"abc"` unhashed instead of Argon2. | Always use `User.objects.create_user(...)` or `apps.users.services.create_user(...)`. |
+|---|---|---|
+| `AttributeError: 'User' object has no attribute 'username'` | Old Django code or snippet assumed default `User`. | Use `user.email` instead (`USERNAME_FIELD = "email"`). |
+| `User.objects.create_user(...)` user has no Free subscription | `UserManager.create_user()` only creates the `users_user` row! | Free plan auto-enrollment happens in `apps/users/services.py:create_user()`, not in the model manager (see `tests/test_subscriptions.py:25-29`). |
+| Admin login works, yet `/api/v1/users/` returns 403 | `is_staff=True` grants `/admin/`, while `/api/v1/users/` checks `role in {"admin", "staff"}`. | Update `user.role` in Django Admin under "Role & status". |
 
 ## Quiz
 
-1. Why does `User.mark_logged_in()` pass `update_fields=["last_login_at", "updated_at"]` instead of just `["last_login_at"]`?
-2. What is the difference between `User.is_staff` and `User.role == "staff"` in this repository?
-3. Why does `UserManager._create_user` call `.lower()` *after* `self.normalize_email(email)`?
+1. Why does `UserManager._create_user()` call `.lower()` *after* `self.normalize_email(email)`?
+2. Why does `UserAdmin` override `ordering`, `fieldsets`, and `add_fieldsets` from `DjangoUserAdmin`?
+3. What is the difference between creating a user via `User.objects.create_user()` versus `apps.users.services.create_user()`?
 
 ---
 
-**Previous:** [Part 4 Index](README.md) · **Next:** [4.2 · User Selectors, Services, and Endpoints](02-user-selectors-services-and-endpoints.md)
+**Previous:** [Part 4 Index](README.md) · **Next:** [4.2 · User selectors, services, and endpoints](02-user-selectors-services-and-endpoints.md)
 
 <details><summary>Quiz answers</summary>
 
-1. Django's `auto_now=True` on `updated_at` only updates the column during `.save(update_fields=...)` if `"updated_at"` is explicitly included in the list. Listing both also avoids accidentally overwriting concurrent changes to other fields.
-2. `is_staff` is Django's built-in flag allowing login to `/admin/`. `role` is this project's RBAC field checked by `IsStaffOrAbove` / `IsAdmin` on API endpoints like `/api/v1/users/` and `/api/v1/dashboard/system/overview/`.
-3. Django's `normalize_email` only lowercases the domain part (after `@`). Adding `.lower()` normalizes the entire address so `Alice@Example.com` and `alice@example.com` are stored identically.
+1. Django's `normalize_email()` only lowercases the domain part after `@`. Calling `.lower()` guarantees the entire address is lowercased so `User@Example.com` and `user@example.com` are treated as the same account.
+2. Django's default `UserAdmin` references a `username` field that doesn't exist on this custom email-keyed `User` model.
+3. `User.objects.create_user()` only writes the `User` row. `apps.users.services.create_user()` checks for duplicate emails (raising `Conflict`), creates the user, AND auto-enrolls them in the `Free` plan inside `@transaction.atomic`.
 
 </details>

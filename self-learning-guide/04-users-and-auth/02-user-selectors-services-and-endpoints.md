@@ -1,64 +1,79 @@
 # 4.2 · User Selectors, Services, and Endpoints
 
-**Time:** 30 min · **Before this:** [4.1 · Custom User, Manager, Signals, and Admin](01-custom-user-manager-and-admin.md) · **Part:** [Part 4](README.md)
+**Time:** 25 minutes · **Before this:** [4.1 · Custom User, Manager, and Admin](01-custom-user-manager-and-admin.md) · **Part:** [Part 4](README.md)
 
 **You will learn:**
-- How **`@transaction.atomic`** keeps user creation and Free-plan enrollment all-or-nothing
-- Why `apps/users/services.py` uses a **lazy import** to avoid circular imports
-- One tiny quirk in `update_profile` when a field value is `None`
-- The three endpoints under `/api/v1/users/` (`me/`, `me/change-password/`, and staff list `""`)
+- How `apps/users/selectors.py` and `services.py` handle user creation, profile patches, and password changes.
+- Why `enroll_in_free_plan` is imported lazily inside `create_user()`.
+- All three `/api/v1/users/` endpoints and their response shapes.
 
 ## Read
 
-Think of a **database transaction** (`@transaction.atomic`) like moving money between two bank accounts: either *both* steps finish (create user + enroll in Free plan), or *neither* happens. If `enroll_in_free_plan(user)` raises `NotFound("Free plan is not configured.")` because nobody ran `seed_plans`, PostgreSQL rolls back the brand-new `User` row automatically—leaving zero half-built orphan accounts!
+Here is the exact contract of `apps/users/urls.py`:
 
-You will also spot a **lazy import**: putting `from apps.subscriptions.services import enroll_in_free_plan` *inside* `create_user()` instead of at the top of the file. Why? Because `subscriptions` depends on `users` (`AUTH_USER_MODEL`), and putting cross-app service imports inside functions breaks circular import loops at startup.
+| Method | Full URL | View | Auth / Role | Response wrapper |
+|---|---|---|---|---|
+| `GET` | `/api/v1/users/me/` | `MeView.get` | `IsAuthenticated` | `success(UserSerializer)` |
+| `PATCH` | `/api/v1/users/me/` | `MeView.patch` | `IsAuthenticated` | `success(UserSerializer, "Profile updated.")` |
+| `POST` | `/api/v1/users/me/change-password/` | `ChangePasswordView.post` | `IsAuthenticated` | `success(message="Password changed.")` |
+| `GET` | `/api/v1/users/` | `UserListView.get` | `IsStaffOrAbove` | `DefaultPagination` (no `success` wrapper!) |
 
-### Endpoints in `apps/users/urls.py`
+### Why the lazy import inside `create_user()`?
 
-| Method & full path | View | Permission | Envelope |
-| --- | --- | --- | --- |
-| `GET /api/v1/users/me/` | `MeView.get` | `IsAuthenticated` | `success(UserSerializer)` |
-| `PATCH /api/v1/users/me/` | `MeView.patch` | `IsAuthenticated` | `success(UserSerializer, "Profile updated.")` |
-| `POST /api/v1/users/me/change-password/` | `ChangePasswordView.post` | `IsAuthenticated` | `success(message="Password changed.")` |
-| `GET /api/v1/users/` | `UserListView.get` | `IsStaffOrAbove` | `DefaultPagination` (no `success` wrapper!) |
+`apps/users/services.py` needs `enroll_in_free_plan` from `apps/subscriptions/services.py`, while `subscriptions` depends on `User`. Putting `from apps.subscriptions.services import enroll_in_free_plan` *inside* the function body avoids circular-import errors at module load time!
 
-Notice how `MeView.patch` uses `ProfileUpdateSerializer` allowing *only* `first_name` and `last_name`—a user can never send `{"role": "admin", "is_verified": true}` to escalate their own privileges!
+> **How this repo uses serializers**
+> - *Usually in tutorials:* A `ModelSerializer` validates input **and** calls `serializer.save()` to write to the database.
+> - *In this repo:* Serializers **never** call `.save()`. They come in four styles:
+>   1. **Read-only `ModelSerializer`** (`read_only_fields = fields`) — shapes safe output (`UserSerializer`, `PlanSerializer`, `UsageQuotaSerializer`, `SubscriptionSerializer`, `APIKeySerializer`).
+>   2. **Input-only `serializers.Serializer`** — checks JSON input and passes `validated_data` to `services.py` (`ProfileUpdateSerializer`, `ChangePasswordSerializer`, `RegistrationSerializer`, `LogoutSerializer`, `EmailVerificationSerializer`, `SubscribeSerializer`, `APIKeyCreateSerializer`).
+>   3. **Docs-only `serializers.Serializer`** — lives in `apps/dashboard/serializers.py` purely for `@extend_schema(...)` OpenAPI docs; views return selector dicts directly.
+>   4. **Subclassed library serializer** — `CustomTokenObtainPairSerializer` extends SimpleJWT in `apps/authentication/tokens.py` and is re-exported in `apps/authentication/serializers.py:9`.
+> - *Why:* Keeping all writes in `services.py` lets views, Celery tasks, and CLI commands reuse the exact same business rules.
+
+### Tiny edge case to spot
+
+Look at `update_profile()` below: if a caller calls `update_profile(user, first_name=None)` directly from Python (not via `ProfileUpdateSerializer`, which rejects `null`), it skips `setattr` but still includes `"first_name"` in `update_fields` (harmlessly writing the old value back).
 
 ## Do
 
-1. Read `apps/users/services.py`, `apps/users/serializers.py`, and `apps/users/views.py` below (we already read `apps/users/selectors.py` in Lesson 1.2).
-2. Also open `apps/users/urls.py` and trace how `path("", UserListView.as_view())` becomes `/api/v1/users/`.
-3. Mentally trace what happens if someone calls `services.update_profile(user, first_name=None, last_name="Lee")` directly from Python (bypassing `ProfileUpdateSerializer`).
+1. Open `apps/users/selectors.py`, `apps/users/services.py`, `apps/users/serializers.py`, `apps/users/urls.py`, and `apps/users/views.py`.
+2. Notice which endpoints are covered in `tests/`: `GET /api/v1/users/me/` is called in `tests/test_api_keys.py`, while `PATCH /users/me/`, `POST /users/me/change-password/`, and `GET /users/` have **no dedicated test file yet**!
 
 ## Check
 
-- In `update_profile`, line 50 skips assigning `first_name` when `value is None`, yet line 52 computes `list(allowed & fields.keys()) + ["updated_at"]`, so `"first_name"` is still passed to `update_fields` (harmless—saves the old value—though mildly untidy). Through the HTTP endpoint, `ProfileUpdateSerializer` rejects `null` anyway.
-- Notice `UserSerializer` marks `read_only_fields = fields` and deliberately omits `password`.
+Verify all three points against the files you opened:
+- `UserSerializer` sets `read_only_fields = fields` — it never writes data and never includes `password`.
+- `ChangePasswordSerializer` calls `validate_strong_password(value)`.
+- `UserListView` orders users by `-created_at` and uses `DefaultPagination`.
 
 ## Line by line
 
-### Piece 1: `apps/users/services.py`
+### Piece 1 — `apps/users/selectors.py`
 
-<!-- source: apps/users/services.py:1-63 -->
+<!-- source: apps/users/selectors.py:1-12 -->
 ```python
-"""User-domain business logic.
-
-Orchestrates user creation and profile updates. Subscription assignment is
-delegated to `apps.subscriptions.services` to keep concerns isolated.
-"""
+"""Read-side queries for users."""
 from __future__ import annotations
 
-from typing import Any
-
-from django.db import transaction
-
-from apps.common.exceptions import Conflict
-
-from .models import User, UserRole
-from .selectors import get_user_by_email
+from .models import User
 
 
+def get_user_by_email(email: str) -> User | None:
+    return User.objects.filter(email__iexact=email.strip()).first()
+
+
+def get_active_user_by_id(user_id) -> User | None:
+    return User.objects.filter(id=user_id, is_active=True).first()
+```
+
+- **Line 8:** `email__iexact` performs a case-insensitive lookup after stripping whitespace — matching `UserManager`'s lowercasing.
+- **Line 12:** Note `get_active_user_by_id` is available as a helper (currently unused by views).
+
+### Piece 2 — `apps/users/services.py`
+
+<!-- source: apps/users/services.py:18-63 -->
+```python
 @transaction.atomic
 def create_user(
     *,
@@ -107,13 +122,54 @@ def change_password(user: User, current_password: str, new_password: str) -> Non
     user.save(update_fields=["password", "updated_at"])
 ```
 
-- **Line 20** · The bare `*` forces keyword-only arguments (`create_user(email=..., password=...)`), preventing callers from swapping `email` and `password` by position!
-- **Lines 28–29** · Friendly pre-check returning HTTP `409` with `code="email_taken"` (PostgreSQL's `unique=True` still backs it up against simultaneous duplicate signups).
-- **Lines 40–42** · Lazy import + call to `enroll_in_free_plan(user)` inside the same atomic transaction.
-- **Line 48** · Allow-list (`allowed = {"first_name", "last_name"}`) prevents mass-assignment vulnerabilities (where a caller passes `role="admin"`).
-- **Lines 58–63** · Requires verifying `current_password` before replacing it—and note: changing password does **not** revoke existing JWT refresh tokens/sessions (a calm security trade-off to remember!).
+- **Line 18:** `@transaction.atomic` means if `enroll_in_free_plan(user)` fails (for example, if `seed_plans` was never run and the `free` plan is missing!), PostgreSQL rolls back creating the `User` row too. No half-created orphan users!
+- **Line 20:** The bare `*` forces keyword arguments (`create_user(email=..., password=...)`) so callers can't accidentally swap `first_name` and `last_name`.
+- **Line 48:** Whitelisting `allowed = {"first_name", "last_name"}` blocks **mass-assignment attacks** (even if someone sends `{"role": "admin", "is_superuser": true}`, it is ignored!).
+- **Lines 58–63:** Checks `current_password` with `user.check_password(...)` before hashing `new_password`. Note that changing the password does **not** automatically blacklist existing JWT refresh tokens or revoke active `UserSession` rows—a common security enhancement to keep in mind.
 
-### Piece 2: `apps/users/views.py`
+### Piece 3 — `apps/users/serializers.py` & `apps/users/views.py`
+
+<!-- source: apps/users/serializers.py:9-44 -->
+```python
+class UserSerializer(serializers.ModelSerializer):
+    """Public-safe user representation."""
+
+    full_name = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = User
+        fields = (
+            "id",
+            "email",
+            "first_name",
+            "last_name",
+            "full_name",
+            "role",
+            "is_verified",
+            "is_active",
+            "created_at",
+            "last_login_at",
+        )
+        read_only_fields = fields
+
+
+class ProfileUpdateSerializer(serializers.Serializer):
+    first_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    last_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
+
+
+class ChangePasswordSerializer(serializers.Serializer):
+    current_password = serializers.CharField(write_only=True)
+    new_password = serializers.CharField(write_only=True, min_length=10)
+
+    def validate_new_password(self, value: str) -> str:
+        from apps.common.validators import validate_strong_password
+
+        validate_strong_password(value)
+        return value
+```
+
+- **Lines 37–38:** `write_only=True` prevents DRF from ever echoing passwords back in serialized responses or OpenAPI response schemas.
 
 <!-- source: apps/users/views.py:23-77 -->
 ```python
@@ -174,31 +230,35 @@ class UserListView(APIView):
         return paginator.get_paginated_response(serializer.data)
 ```
 
-- **Line 28 / 32 / 48 / 71** · `@extend_schema(...)` feeds metadata straight into `drf-spectacular` so Swagger UI and Redoc document request/response shapes accurately.
-- **Line 40** · `serializer.is_valid(raise_exception=True)` triggers DRF `ValidationError` → `custom_exception_handler` returns HTTP `400` automatically if input is invalid.
-- **Line 73** · Plain `APIView` does *not* paginate automatically like DRF's generic views—so `UserListView` manually instantiates `DefaultPagination`, slices the queryset, serializes that page, and calls `get_paginated_response`.
+- **Lines 39–42:** Notice the clean 4-line DRF view rhythm used throughout this repo:
+  1. `serializer = ...(data=request.data)`
+  2. `serializer.is_valid(raise_exception=True)`
+  3. Call `services.<action>(...)`
+  4. Return `success(...)`
+- **Line 73:** `UserListView` queries `User.objects.all()` directly (a simple read). Remember `IsStaffOrAbove` ensures ordinary customers receive `403`.
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| `404` `plan_missing` when calling `create_user` | `seed_plans` was never run, so the Free plan does not exist. | Run `python manage.py seed_plans`. Because of `@transaction.atomic`, no half-created user was saved. |
-| Sending `{"role": "admin"}` in `PATCH /api/v1/users/me/` does nothing | Both `ProfileUpdateSerializer` and `update_profile` ignore fields outside `first_name`/`last_name`. | Intentional mass-assignment defense. |
+|---|---|---|
+| `POST /api/v1/auth/register/` fails with `404 plan_missing` | `seed_plans` hasn't been run yet, so `create_user()` rolled back the new user! | Run `python manage.py seed_plans` (Docker `entrypoint.sh` runs this automatically). |
+| Sending `{"role": "admin"}` to `PATCH /users/me/` returns `200` yet `role` didn't change | Both `ProfileUpdateSerializer` and `update_profile()` ignore fields outside `first_name`/`last_name`. | Expected security protection against mass assignment! |
+| Changing password keeps an old device logged in | `change_password()` only updates `password` and `updated_at`. | It does not revoke `UserSession` rows or blacklist refresh tokens. |
 
 ## Quiz
 
-1. If `enroll_in_free_plan(user)` fails inside `apps/users/services.py:42`, does the new `User` stay in PostgreSQL? Why or why not?
-2. Why does `update_profile` check `allowed = {"first_name", "last_name"}` even though `ProfileUpdateSerializer` already restricts fields?
-3. What happens to a user's existing logged-in JWT sessions when they call `change_password`?
+1. If `enroll_in_free_plan(user)` raises `NotFound("Free plan is not configured.")`, does the new `User` row stay saved in PostgreSQL? Why?
+2. How does `update_profile()` defend against a customer sending `{"role": "admin"}` even if someone calls it straight from Python without the serializer?
+3. Which security action does `change_password()` **not** perform automatically after changing a password?
 
 ---
 
-**Previous:** [4.1 · Custom User, Manager, Signals, and Admin](01-custom-user-manager-and-admin.md) · **Next:** [4.3 · Auth Models and Custom JWT Claims](03-auth-models-and-jwt-claims.md)
+**Previous:** [4.1 · Custom User, Manager, and Admin](01-custom-user-manager-and-admin.md) · **Next:** [4.3 · Auth models and JWT claims](03-auth-models-and-jwt-claims.md)
 
 <details><summary>Quiz answers</summary>
 
-1. No. `create_user` is decorated with `@transaction.atomic`, so any uncaught exception inside it triggers a database rollback, undoing the `User` insert too.
-2. Defense in depth: `services.py` can be called directly from Python, CLI commands, or future views that might not use `ProfileUpdateSerializer`. Keeping the allow-list in the service prevents accidental mass-assignment from any caller.
-3. Nothing—`change_password` updates `user.password` and `updated_at` only; it does not revoke `UserSession` rows or blacklist existing refresh tokens.
+1. No. `create_user()` is decorated with `@transaction.atomic`, so PostgreSQL rolls back the `User` insert if `enroll_in_free_plan(user)` raises an exception.
+2. It checks `if key in allowed and value is not None:` where `allowed = {"first_name", "last_name"}`, silently ignoring any other keys such as `role` or `is_superuser`.
+3. It does not revoke existing `UserSession` rows or blacklist existing JWT refresh tokens, so an attacker holding an old refresh token could still refresh until it expires or is manually revoked.
 
 </details>

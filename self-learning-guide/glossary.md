@@ -1,73 +1,59 @@
 # Glossary
 
-Alphabetical plain-English definitions for technical terms used in this guide. Only terms that appear in this repository's lessons are listed here.
+Plain-English definitions for every term used in this guide, tagged with the lesson where it first appears and a real example from `saas-backend-api`.
 
 | Term | Plain-English meaning | First lesson | Repository example |
-| --- | --- | --- | --- |
-| Abstract model | A Django model base class that adds reusable fields without creating its own database table. | 3.1 | `UUIDModel`, `TimeStampedModel`, `BaseModel` in `apps/common/models.py` |
-| API (Application Programming Interface) | A structured menu of URLs and rules that lets one program ask another program for data or actions. | 1.1 | Endpoints under `/api/v1/` in `config/urls.py` |
-| API key | A long random secret string passed in a request header so scripts or services can prove who they are without logging in interactively. | 1.3 | `sk_live_...` keys in `apps/api_keys/models.py` |
-| Argon2 | A slow, memory-hard password-hashing algorithm designed to make guessing leaked passwords expensive. | 1.3 | `PASSWORD_HASHERS` in `config/settings/base.py` |
-| ASGI | Asynchronous Server Gateway Interface; the modern Python standard connecting async web servers to Django. | 2.1 | `config/asgi.py` |
-| Atomic operation | An update performed as one indivisible database step so two requests running at the same time cannot overwrite each other's count. | 5.2 | `F("requests_used") + 1` in `apps/subscriptions/services.py` |
-| Authentication | Checking *who* is making a request (for example, verifying a JWT token or API key). | 1.1 | `JWTAuthentication` and `APIKeyAuthentication` |
-| Authorization (permissions) | Checking *what* an authenticated user is allowed to do (for example, whether they have the `staff` or `admin` role). | 1.1 | `IsStaffOrAbove` in `apps/common/permissions.py` |
-| Blacklist (token) | A database list of revoked refresh tokens so they can no longer be exchanged for new access tokens. | 1.3 | `rest_framework_simplejwt.token_blacklist` in `config/settings/base.py` |
-| Bounded context (Django app) | A self-contained module dedicated to one business area (like `users` or `subscriptions`) instead of grouping all files by technical type. | 1.2 | `LOCAL_APPS` in `config/settings/base.py` |
-| Celery | A Python background job system that runs slow or scheduled tasks (like sending emails or nightly rollups) outside the HTTP request cycle. | 1.3 | `config/celery.py` |
-| Celery Beat | Celery's alarm-clock process that triggers periodic tasks on a schedule. | 1.3 | `beat` service in `docker-compose.yml` |
-| CI (Continuous Integration) | Automated checks run on every push or pull request to catch lint issues, missing migrations, broken tests, or leaked secrets. | 7.3 | `.github/workflows/ci.yml` |
-| Constant-time comparison | Comparing two secret hashes so the check takes the same time regardless of where the first wrong character is, preventing timing leaks. | 3.1 | `constant_time_compare` in `apps/common/utils.py` |
-| `contextvars` | Python standard-library storage that keeps a variable separate for each active request/thread/task without passing it as a function argument. | 3.3 | `_request_id_ctx` in `apps/common/middleware.py` |
-| CORS | Cross-Origin Resource Sharing; browser security rules controlling which frontend websites may call this API. | 2.1 | `CORS_ALLOWED_ORIGINS` in `config/settings/base.py` |
-| Database transaction | A group of database writes that either all succeed together (commit) or all undo together (rollback) if an error occurs. | 4.2 | `@transaction.atomic` in `apps/users/services.py` |
-| DRF (Django REST Framework) | A library built on Django for writing JSON APIs, handling serializers, auth, permissions, throttling, pagination, and error responses. | 1.2 | `REST_FRAMEWORK` dict in `config/settings/base.py` |
-| Endpoint | A specific combination of HTTP method and URL path that triggers one API action. | 1.1 | `POST /api/v1/auth/login/` |
-| Envelope (JSON) | A consistent wrapper object around API responses so clients always know where to find success data or error details. | 1.1 | `success()` in `apps/common/responses.py` and `custom_exception_handler` |
-| Environment variable | A key-value setting passed into a running program from outside its source code (for example, from `.env` or Docker). | 0.2 | `DJANGO_SECRET_KEY`, `POSTGRES_HOST` in `.env.example` |
-| Factory (test) | A helper class that builds valid database records for tests with sensible defaults so each test only specifies what it cares about. | 7.3 | `UserFactory` in `tests/factories.py` |
-| Feature flag | A boolean toggle stored in data (rather than hardcoded) that controls whether a plan includes a capability. | 5.1 | `Plan.features` JSON in `apps/subscriptions/models.py` |
-| Fixture (pytest) | A reusable setup function that provides test objects (like an authenticated API client or seeded plans) to test functions. | 7.3 | `auth_client` in `tests/conftest.py` |
-| Foreign key | A database column storing the ID of a row in another table, linking records together (for example, a subscription belonging to a user). | 1.2 | `Subscription.user` in `apps/subscriptions/models.py` |
-| Gunicorn | A production-ready Python WSGI server that runs multiple worker processes/threads to serve Django requests concurrently. | 7.2 | `scripts/start-prod.sh` |
-| Hash (SHA-256) | A one-way mathematical fingerprint of text. You can recompute the hash to verify a match, but you cannot reverse it back to the original secret. | 1.3 | `hash_token` in `apps/common/utils.py` |
-| Health check (liveness probe) | A tiny endpoint returning `200 OK` so orchestrators and load balancers know the server is alive. | 2.2 | `health` view at `/health/` in `config/urls.py` |
-| HSTS | HTTP Strict Transport Security; a response header telling browsers to connect only over HTTPS in the future. | 7.2 | `SECURE_HSTS_SECONDS` in `config/settings/production.py` |
-| HTTP header | Metadata sent as `Name: Value` lines alongside an HTTP request or response (for auth tokens, content types, request IDs, and so on). | 1.1 | `X-API-Key`, `Authorization`, `X-Request-ID` |
-| HTTP method | The verb saying what action a client wants: `GET` (read), `POST` (create/action), `PATCH` (partial update), etc. | 1.1 | `MeView.get` and `MeView.patch` in `apps/users/views.py` |
-| HTTP status code | A three-digit number summarizing the outcome of a request (2xx success, 4xx client error, 5xx server error). | 1.1 | `409 Conflict`, `429 Too Many Requests` |
-| Idempotent | Safe to run multiple times without creating duplicates or breaking state. | 5.1 | `seed_plans.py` using `update_or_create` |
-| Index (database) | A sorted lookup structure on one or more table columns that speeds up searching, at a small extra cost on writes. | 3.1 | `db_index=True` on `User.email` |
-| JSON | JavaScript Object Notation; a plain-text data format shaped much like Python dictionaries, lists, strings, numbers, booleans, and `null`. | 1.1 | `{"status": "ok"}` from `/health/` |
-| `jti` (JWT ID) | A unique identifier claim embedded inside a JWT so the server can track or revoke that specific token. | 4.3 | `UserSession.refresh_jti` in `apps/authentication/models.py` |
-| JWT (JSON Web Token) | A signed, base64-encoded package containing claims (like user ID, role, expiry) that the server can verify without looking up a session table. | 1.3 | `CustomTokenObtainPairSerializer` in `apps/authentication/tokens.py` |
-| Lazy import | Putting an `import` statement inside a function instead of the top of the file, often to avoid circular import loops between two apps. | 4.2 | `enroll_in_free_plan` import in `apps/users/services.py` |
-| Manager (Django) | The object attached to `Model.objects` that provides database query helpers like `.filter()` and `.create_user()`. | 4.1 | `UserManager` in `apps/users/managers.py` |
-| Message broker | A queue service that stores background job messages sent by Django until a Celery worker picks them up. | 1.3 | Redis URL in `CELERY_BROKER_URL` |
-| Middleware | Code wrapped around Django views like layers of an onion; every request passes inward through it and every response passes back outward. | 1.2 | `MIDDLEWARE` in `config/settings/base.py` |
-| Migration | A versioned Python script generated by Django that applies table/column/index changes to PostgreSQL. | 1.2 | `apps/users/migrations/0001_initial.py` |
-| Model (Django) | A Python class describing a database table, its columns, constraints, and row-level helper methods. | 1.2 | `Plan`, `Subscription`, `UsageQuota` in `apps/subscriptions/models.py` |
-| Multi-stage Docker build | Building dependencies in a temporary image stage, then copying only the needed runtime files into a smaller final image. | 2.3 | `Dockerfile` (`builder` and `runtime` stages) |
-| Nginx | A fast web server and reverse proxy that sits in front of Gunicorn in production to forward traffic and set proxy headers. | 7.2 | `nginx/nginx.conf` |
-| One-shot token | A secret token (for email verification or password reset) that works once and then records `used_at` so replays fail. | 4.3 | `EmailVerificationToken.consume()` |
-| OpenAPI / Swagger / Redoc | A machine-readable description of every API endpoint (`OpenAPI 3`), rendered into interactive docs (`Swagger UI`) and readable docs (`Redoc`). | 1.1 | `/api/schema/`, `/api/docs/`, `/api/redoc/` |
-| ORM (Object-Relational Mapper) | A tool (Django's ORM) that translates Python method calls like `.filter(...)` into SQL queries for PostgreSQL. | 1.2 | `get_active_subscription` in `apps/subscriptions/selectors.py` |
-| Pagination | Splitting long list responses into smaller numbered pages (`page`, `page_size`). | 3.2 | `DefaultPagination` in `apps/common/pagination.py` |
-| Partial unique constraint | A database uniqueness rule that applies only to rows matching a condition (for example, only `status='active'`). | 5.1 | `uniq_active_subscription_per_user` in `apps/subscriptions/models.py` |
-| RBAC | Role-Based Access Control; deciding permissions from a user's assigned role (`customer`, `staff`, `admin`). | 3.3 | `UserRole` and `apps/common/permissions.py` |
-| Redis | An in-memory key-value store used here for caching/throttling counters and as Celery's message broker. | 1.3 | `REDIS_URL` in `config/settings/base.py` |
-| Refresh-token rotation | Issuing a brand-new refresh token every time the client refreshes, while blacklisting the old refresh token. | 1.3 | `ROTATE_REFRESH_TOKENS` in `config/settings/base.py` |
-| Reverse proxy | A server facing clients that forwards requests to an internal app server behind it, adding headers like `X-Forwarded-Proto`. | 7.2 | `nginx/nginx.conf` |
-| Rollup | A pre-computed summary table (here, one row per user per day) built from raw append-only event rows. | 6.1 | `DailyUsage` in `apps/analytics/models.py` |
-| Selector | In this repo's layered pattern, a function dedicated strictly to *reading* data from the ORM. | 1.2 | `apps/analytics/selectors.py` |
-| Sentry | An external error-monitoring service that captures unhandled production exceptions (configured only when `SENTRY_DSN` is set). | 7.2 | `config/settings/production.py` |
-| Serializer (DRF) | A class that validates incoming JSON into Python data and converts model instances back into JSON-safe dictionaries. | 1.2 | `RegistrationSerializer` in `apps/authentication/serializers.py` |
-| Service layer | Functions holding business rules and database transactions, kept separate from HTTP views so views, CLI commands, and Celery tasks can reuse them. | 1.2 | `apps/subscriptions/services.py` |
-| Signal (Django) | A hook that fires automatically when certain model events happen (reserved as an empty placeholder in this repo). | 4.1 | `apps/users/signals.py` |
-| SMTP | Simple Mail Transfer Protocol; the standard protocol for sending emails (captured locally by MailHog during development). | 2.3 | `EMAIL_HOST` in `config/settings/base.py` |
-| Throttling (rate limiting) | Capping how many requests a client can make per time window (for example, `60/min`) to protect the API from abuse or overload. | 3.3 | `PlanScopedUserThrottle` in `apps/common/throttling.py` |
-| TTL (Time To Live) | How long a token or cached value stays valid before expiring. | 2.1 | `EMAIL_VERIFICATION_TOKEN_TTL_HOURS = 24` |
-| UUID | Universally Unique Identifier; a 128-bit random ID (like `550e8400-e29b-...`) used instead of predictable sequential integers `1, 2, 3`. | 3.1 | `UUIDModel` in `apps/common/models.py` |
-| Virtual environment (`venv`) | An isolated folder holding a project's own Python interpreter and installed packages so projects do not clash. | 0.2 | `.venv` in `README.md`, `/opt/venv` in `Dockerfile` |
-| WhiteNoise | Middleware allowing Gunicorn/Django to serve collected static files directly with compression and caching headers. | 7.2 | `config/settings/production.py` |
-| WSGI | Web Server Gateway Interface; the standard Python interface connecting synchronous servers like Gunicorn to Django. | 2.1 | `config/wsgi.py` |
+|---|---|---|---|
+| Abstract base model | A Django model class (`abstract = True`) that shares columns with child models without creating its own database table. | 3.1 | `UUIDModel`, `TimeStampedModel`, `BaseModel` in `apps/common/models.py` |
+| API key | A long random secret string (`sk_live_...`) used by scripts/servers instead of a username and password. | 1.3 | `APIKey` in `apps/api_keys/models.py` |
+| Argon2 | A deliberately slow, memory-heavy password-hashing algorithm designed to frustrate brute-force guessing. | 1.3 | `PASSWORD_HASHERS` in `config/settings/base.py` |
+| ASGI | Asynchronous Server Gateway Interface — Python standard for async web servers (present here, unused by Gunicorn prod script). | 2.1 | `config/asgi.py` |
+| Atomic transaction | A database block (`@transaction.atomic`) where every write succeeds together or rolls back completely on error. | 1.3 | `create_user`, `subscribe`, `rotate_api_key` |
+| Bounded context | An app folder grouped by business responsibility (`users`, `subscriptions`, `api_keys`) rather than technical file type. | 0.2 | `LOCAL_APPS` in `config/settings/base.py` |
+| Broker (Celery) | A message queue storing background job tickets until a worker process picks them up. | 1.3 | `CELERY_BROKER_URL` (Redis DB 1) |
+| Celery Beat | A scheduler process that puts periodic tasks onto the broker on a timetable. | 1.3 | `beat` service in `docker-compose.yml` |
+| Celery worker | A separate background Python process that executes `@shared_task` functions pulled from Redis. | 1.3 | `worker` service in `docker-compose.yml` |
+| CI (Continuous Integration) | Automated checks (lint, migrations, tests, secret scan, Docker build) run on every Git push or pull request. | 7.3 | `.github/workflows/ci.yml` |
+| Constant-time comparison | Comparing two strings in a fixed amount of time (`hmac.compare_digest`) so timing differences cannot leak secrets. | 1.3 | `constant_time_compare()` in `apps/common/utils.py` |
+| `contextvars.ContextVar` | A Python variable isolated per thread/async task so concurrent requests never overwrite each other's state. | 3.3 | `_request_id_ctx` in `apps/common/middleware.py` |
+| CORS | Cross-Origin Resource Sharing — HTTP headers controlling which browser websites are allowed to call this API. | 2.1 | `CORS_ALLOWED_ORIGINS` in `config/settings/base.py` |
+| Daily rollup | A pre-computed summary row per `(user, date)` so long-range charts don't scan millions of raw logs. | 6.1 | `DailyUsage` in `apps/analytics/models.py` |
+| Django REST Framework (DRF) | A toolkit layered on Django adding JSON serializers, `APIView`, authentication, permissions, pagination, and throttling. | 1.2 | `REST_FRAMEWORK` in `config/settings/base.py` |
+| `F()` expression | A Django ORM helper pushing math (`requests_used = requests_used + 1`) directly into SQL to prevent lost concurrent updates. | 5.2 | `record_request()` in `apps/subscriptions/services.py` |
+| Fixture (pytest) | A reusable setup helper (like a logged-in client or seeded database) injected into test functions by parameter name. | 7.3 | `_seed_plans`, `api_client`, `user`, `auth_client` in `tests/conftest.py` |
+| gitleaks | A scanner that checks Git commits for accidentally committed secrets or tokens matching known patterns. | 7.2 | `.gitleaks.toml` and `secrets` job in `.github/workflows/ci.yml` |
+| Gunicorn | A production-grade WSGI server that runs multiple Django worker processes/threads concurrently. | 7.2 | `scripts/start-prod.sh` |
+| Hash function | A one-way mathematical function turning input text into a fixed-length fingerprint that cannot be reversed. | 1.3 | `hash_token()` (SHA-256) in `apps/common/utils.py` |
+| HSTS | HTTP Strict Transport Security — response header instructing browsers to only connect via HTTPS. | 7.2 | `SECURE_HSTS_SECONDS` in `config/settings/production.py` |
+| HTTP envelope | A consistent outer JSON wrapper (`{"success": true, "data": ...}` or `{"error": {"code", "message", "details"}}`). | 1.1 | `apps/common/responses.py`, `apps/common/exception_handler.py` |
+| Idempotent | Safe to run multiple times without creating duplicates or changing the final result after the first run. | 5.1 | `seed_plans` and `rollup_daily_usage()` |
+| `jti` (JWT ID) | A unique identifier claim embedded inside a JWT token, used here to link a refresh token to a `UserSession`. | 4.3 | `UserSession.refresh_jti` in `apps/authentication/models.py` |
+| JSON | JavaScript Object Notation — lightweight text format matching Python dicts, lists, strings, numbers, bools, and `None`/`null`. | 1.1 | Request/response bodies across `/api/v1/` |
+| JWT | JSON Web Token — a signed (`header.payload.signature`) token carrying readable, tamper-evident claims. | 1.3 | `CustomTokenObtainPairSerializer` in `apps/authentication/tokens.py` |
+| Lazy authentication | DRF's pattern of decoding JWT/API-key headers inside `APIView.dispatch()`, *after* Django middleware has already run. | 1.2 | Affects `SubscriptionContextMiddleware` in `apps/subscriptions/middleware.py` |
+| MailHog | A local development fake SMTP server with a web inbox UI (`:8025`) so emails never leave your machine. | 2.3 | `mailhog` service in `docker-compose.yml` |
+| Mass-assignment attack | Sending unexpected extra fields (like `role: "admin"`) in an update payload hoping the server saves them blindly. | 4.2 | Blocked by `allowed` whitelist in `apps/users/services.py` |
+| Middleware | Wrapper classes around Django views; entry code runs top-to-bottom, return code runs bottom-to-top. | 1.2 | `MIDDLEWARE` in `config/settings/base.py` |
+| Migration | Versioned Python files telling Django how to create or alter PostgreSQL tables to match `models.py`. | 1.2 | `apps/*/migrations/0001_initial.py`, `0002_initial.py` |
+| Multipart email | An email containing both a plaintext `.txt` body and a styled `.html` alternative. | 7.1 | `_send_html_email()` in `apps/authentication/tasks.py` |
+| Nginx | A reverse proxy receiving public HTTP traffic, forwarding headers, and proxying API requests to Gunicorn. | 7.2 | `nginx/nginx.conf` |
+| OpenAPI 3 | A standard machine-readable specification describing every API endpoint, parameter, auth scheme, and response shape. | 2.2 | `/api/schema/`, `/api/docs/`, `/api/redoc/` via `drf-spectacular` |
+| ORM | Object-Relational Mapper — lets Python code query database tables as classes/objects instead of hand-writing SQL. | 1.2 | `User.objects.filter(...)` |
+| Pagination | Splitting long lists into fixed-size pages (`page`, `page_size`) with a hard cap (`max_page_size = 100`). | 3.2 | `DefaultPagination` in `apps/common/pagination.py` |
+| Partial unique constraint | A PostgreSQL `UNIQUE` index restricted by a `WHERE` condition (`status = 'active'`). | 5.1 | `uniq_active_subscription_per_user` in `apps/subscriptions/models.py` |
+| Prefix (API key) | The first 12 characters of an API key (`sk_live_xxxx`), stored unhashed and indexed for fast lookup and display. | 5.3 | `PREFIX_LEN_FOR_DISPLAY = 12` in `apps/api_keys/models.py` |
+| RBAC | Role-Based Access Control — granting permissions based on `user.role` (`admin`, `staff`, `customer`). | 3.3 | `IsAdmin`, `IsStaffOrAbove` in `apps/common/permissions.py` |
+| Refresh token rotation | Issuing a new refresh token every time `/auth/token/refresh/` is called and blacklisting the old one. | 1.3 | `ROTATE_REFRESH_TOKENS = True` in `config/settings/base.py` |
+| Row-level lock | `select_for_update()` — holds a PostgreSQL lock on selected rows until the transaction ends to stop concurrent double-updates. | 5.4 | `rotate_api_key()` in `apps/api_keys/services.py` |
+| Selector | A read-side function holding reusable ORM queries and aggregations, keeping complex reads out of views. | 1.2 | `apps/analytics/selectors.py`, `apps/subscriptions/selectors.py` |
+| Sentinel value | A special value outside the normal range used to signal a special state (`-1` means "unlimited quota"). | 5.1 | `UsageQuota.quota_remaining` in `apps/subscriptions/models.py` |
+| Serializer | A DRF class that validates incoming JSON and converts Python model instances into JSON-safe dictionaries. | 1.2 | `UserSerializer`, `RegistrationSerializer`, `APIKeySerializer` |
+| Service layer | Functions holding business rules, state transitions, and DB transactions, independent of HTTP requests. | 1.2 | `apps/*/services.py` |
+| SHA-256 | A fast, one-way cryptographic hash producing a 64-character hex digest; safe here for 256-bit random tokens and API keys. | 1.3 | `hash_token()` in `apps/common/utils.py` |
+| Stateless | Each HTTP request carries all auth info needed to process it; the server doesn't rely on remembering prior requests in RAM. | 1.1 | JWT Bearer and `X-API-Key` auth headers |
+| Throttling | Rate-limiting how many requests a client or user can send per time window (stored in Redis). | 3.3 | `PlanScopedUserThrottle` in `apps/common/throttling.py` |
+| TTL (Time To Live) | How long a token remains valid before expiring (`24h` for email verification, `1h` for password reset). | 4.3 | `EMAIL_VERIFICATION_TOKEN_TTL_HOURS` in `config/settings/base.py` |
+| User enumeration | A privacy/security leak where different responses reveal whether an email address is registered. | 4.4 | Prevented by silent 200s in `resend_verification()` and `request_password_reset()` |
+| UUIDv4 | A random 128-bit identifier (`550e8400-...`) used as primary keys instead of guessable integers (`1, 2, 3`). | 1.3 | `UUIDModel.id` in `apps/common/models.py` |
+| WhiteNoise | Middleware allowing Gunicorn to serve compressed static files directly in Python. | 7.2 | `config/settings/production.py` |
+| WSGI | Web Server Gateway Interface — standard interface between Gunicorn and synchronous Django apps. | 2.1 | `config/wsgi.py` |

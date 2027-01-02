@@ -1,106 +1,126 @@
-# 7.4 · Capstone: Full System and Next Steps
+# 7.4 · Capstone: End-to-End and Next Steps
 
-**Time:** 50 min · **Before this:** [7.3 · Tests, Factories, and CI Pipeline](03-tests-factories-and-ci.md) · **Part:** [Part 7](README.md)
+**Time:** 30 minutes · **Before this:** [7.3 · Tests, factories, linting, and CI](03-tests-factories-and-ci.md) · **Part:** [Part 7](README.md)
 
 **You will learn:**
-- How every layer of `saas-backend-api` connects into one coherent system
-- How to trace, diagnose, and plan a safe fix using a **scratch-only** engineering challenge
-- Concrete completion criteria, a production safety checklist, and real next explorations
+- How every single app, middleware, service, model, and container connects as one coherent system.
+- How to verify your own understanding through three independent tracing challenges.
+- What to fix or build next (grounded in real issues and comments we discovered in this repo!).
 
 ## Read
 
-Congratulations—you have walked through every non-migration source module in `saas-backend-api`! Here is the entire system in one glance:
+Take a step back and look at the entire machine you just learned:
 
 ```text
-Config & Entry (Part 2)       manage.py / wsgi.py / celery.py / settings/* / urls.py / Docker
-        |
-Shared Tools (Part 3)         BaseModel / utils / validators / DomainError / exception_handler
-                              success() / pagination / permissions / throttle / RequestID & logging
-        |
-Identity (Part 4)             User + UserManager -> EmailVerification / PasswordReset / UserSession
-                              CustomTokenObtainPairSerializer (JWT) + 10 auth endpoints
-        |
-Billing & Keys (Part 5)       Plan + Subscription (partial unique) + UsageQuota (F() increment)
-                              APIKey (sk_live_ prefix + SHA-256 + constant_time_compare)
-        |
-Observability (Part 6)        RequestLog + DailyUsage + rollup + 5 user / 3 staff dashboard routes
-        |
-Async, Ops & QA (Part 7)      Celery email & nightly tasks / Gunicorn + Nginx / pytest + CI
+                       ┌───────────────────┐
+  Client / Browser ──► │  Nginx (prod :80) │
+                       └─────────┬─────────┘
+                                 ▼
+                       ┌───────────────────┐
+                       │ Gunicorn / Django │
+                       └─────────┬─────────┘
+                                 ▼
+  RequestIDMiddleware ──► RequestLoggingMiddleware ──► RequestAnalyticsMiddleware ──► SubscriptionContextMiddleware
+                                 │                                  │
+                                 ▼                                  │ (on response)
+                         config/urls.py                             ▼
+              ┌──────────┬───────┼───────┬──────────┐     RequestLog + UsageQuota.F()+1
+              ▼          ▼       ▼       ▼          ▼
+            auth       users    subs  api_keys  dashboard ──► analytics.selectors (RequestLog & DailyUsage)
+              │          │       │       │
+              └──────────┴───────┴───────┘
+                         │
+            ┌────────────┼──────────────┐
+            ▼            ▼              ▼
+      PostgreSQL 16   Redis 7      Celery worker / beat
+     (models + F()   (throttle +   (emails, expiry sweep,
+      + constraints)  broker)       daily rollup)
 ```
 
-Now read [Appendix B · End-to-End Walkthroughs](../appendices/end-to-end-walkthrough.md) from top to bottom—you will recognize **every single file, function, header, transaction, and edge case** it names!
+### Real-code quirks ledger (everything you caught across this course!)
 
-### Completion criteria (you finished this guide when you can…)
-
-- [ ] Trace `POST /api/v1/auth/register/` from middleware → URL → serializer → `register_user` → `create_user` → `enroll_in_free_plan` → `issue_verification_token` → Celery email task.
-- [ ] Explain why passwords use Argon2 while API keys and reset tokens use SHA-256 (and why API keys are returned once).
-- [ ] Explain why `Subscription` uses a partial unique constraint and why `rotate_api_key` revokes the old key before creating the new one.
-- [ ] Explain how `_scope(qs, user)` prevents leaking anonymous-only rows on staff dashboards.
-- [ ] Name at least **five** real subtleties/doc-vs-code mismatches in this codebase without looking them up (middleware `_duration_ms`, `SubscriptionContextMiddleware` before DRF auth, `CELERY_RESULT_BACKEND`, `RefreshView`/`UserSession` drift, and `nginx.conf` staticfiles volume!).
-- [ ] Know which checks run in CI (`.github/workflows/ci.yml`) and which areas still lack tests.
-
-### Production safety checklist (grounded in `README.md` + our findings)
-
-- [ ] Set a strong unique `DJANGO_SECRET_KEY`, `DJANGO_DEBUG=False`, exact `DJANGO_ALLOWED_HOSTS`, and `CORS_ALLOWED_ORIGINS`.
-- [ ] Configure real SMTP (`EMAIL_HOST`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_USE_TLS=True`) and `SENTRY_DSN`.
-- [ ] Terminate TLS in front of Nginx and ensure `X-Forwarded-Proto: https` is set (fixes the `SECURE_SSL_REDIRECT` loop).
-- [ ] Share a `/app/staticfiles/` volume with Nginx (or route `/static/` to Gunicorn/WhiteNoise).
-- [ ] Schedule `subscriptions.expire_due_subscriptions` and `analytics.rollup_daily_usage` in `/admin/` (**Periodic tasks**).
-- [ ] Add backups/PITR for PostgreSQL and a retention purge task for `RequestLog`.
+1. `apps/analytics/middleware.py:58` vs `apps/common/middleware.py:74`: reverse middleware return order forces `RequestLog.response_ms = 0` on every live request.
+2. `apps/subscriptions/middleware.py:26-31`: runs *before* DRF lazy auth, so JWT and API-key requests always see `subscription = None` and `subscription_plan_slug = "free"` (affecting `PlanScopedUserThrottle`, `HasActiveSubscription`, and `HasFeature`).
+3. `apps/authentication/views.py:97-102` (`RefreshView`): token rotation issues a new `jti` without updating `UserSession.refresh_jti`, so `logout()` after a refresh won't mark the session revoked.
+4. `apps/authentication/services.py:169-176` (`revoke_session`): sets `revoked_at` without blacklisting the refresh token in `token_blacklist`.
+5. `apps/authentication/services.py:65` (inside `register_user`'s `@transaction.atomic`): dispatches Celery `.delay()` before DB commit (risking `"user not found"` on a fast worker).
+6. `apps/authentication/tokens.py:32`: JWT `plan` claim ignores `expires_at` (and line 40 `if not self.user.is_active` is unreachable after `ModelBackend` in `super().validate`).
+7. `apps/api_keys/views.py:1`: docstring claims API-key endpoints are JWT-only, yet `authentication_classes` is not restricted — API keys are still accepted there!
+8. `apps/api_keys/authentication.py:64`: `auth[0].decode("ascii")` sits outside the `try/except UnicodeDecodeError`.
+9. `apps/subscriptions/services.py:102`: `start.replace(year=start.year + 50)` crashes on February 29 leap days; `record_request()` has a tiny check-then-increment race window; `cancel()` on Free resets quota to 0.
+10. `config/settings/base.py:271`: hardcodes `CELERY_RESULT_BACKEND = "django-db"`, ignoring `.env.example`'s Redis DB 2 URL.
+11. `docker-compose.prod.yml` + `nginx/nginx.conf` + `config/settings/production.py`: `SECURE_SSL_REDIRECT = True` loops on port 80 without upstream TLS; `/app/staticfiles/` lacks a shared volume between `web` and `nginx`.
+12. `apps/analytics/selectors.py`: only `monthly_chart()` reads `DailyUsage` (3 of 4 selectors query `RequestLog`); `monthly_chart()` uses `31 * (months - 1)` which can span one extra month.
+13. Docs drift: `project_structure.txt` is outdated; `README.md` omits the 3 `/dashboard/system/` endpoints; `LICENSE` file is missing; `HasFeature` docstring shows `HasFeature('api_keys')` instead of `HasFeature.with_key("api_keys")`.
+14. `apps/analytics/middleware.py:50`: **Unverified at runtime** whether Django's `request.auth` receives DRF's `APIKey` instance in middleware after `APIView.dispatch()`.
 
 ## Do
 
-Complete this **independent capstone challenge** on paper (or in a separate scratch copy/branch outside the read-only study workflow—never edit the repo while learning!):
+Before calling yourself done, complete these **three independent tracing challenges** on paper (no files modified!):
 
-> **Scenario:** A Pro customer reports three things:
-> 1. *"Every row in `analytics_request_log` shows `response_ms = 0`!"*
-> 2. *"Even though I pay for Pro (`600/min`), I hit `429` after ~60 JWT requests in a minute!"*
-> 3. *"I refreshed my access token and then logged out with the new refresh token, but my device still shows `is_active: true` in `/api/v1/auth/sessions/`!"*
-
-For **each** of the three reports:
-1. Name the exact file(s) and line number(s) causing it.
-2. Explain in two plain-English sentences *why* it happens.
-3. Sketch the smallest safe change you would make in a future fork/branch, and write down one `pytest` assertion that would prove your fix works!
+1. **Challenge 1 — API-key request trace:** Trace `GET /api/v1/users/me/` with `X-API-Key: sk_live_<your_key>` through every file and function from `config/urls.py` to the JSON response and `RequestLog` write. Then compare your answer with [End-to-End Walkthrough](../appendices/end-to-end-walkthrough.md).
+2. **Challenge 2 — Design a fix (on paper):** How would you fix the `RequestLog.response_ms = 0` bug in the smallest possible change?
+3. **Challenge 3 — Design a test (on paper):** Write out the assertions you would add to `tests/test_authentication.py` to catch the "logout after token refresh leaves `UserSession` active" bug.
 
 ## Check
 
-Compare your diagnostic plan against the verified source locations:
+### Concrete completion criteria
 
-1. **`response_ms = 0`**: `config/settings/base.py:95-96`, `apps/common/middleware.py:74`, `apps/analytics/middleware.py:58`. Fix direction: measure timing inside `RequestAnalyticsMiddleware` (or move `RequestAnalyticsMiddleware` before `RequestLoggingMiddleware` so logging finishes its `duration_ms` first!). Test: make a request and assert `RequestLog.objects.last().response_ms >= 0` (and verify timing comes from the measurement hook, e.g., by mocking `time.monotonic`).
-2. **Pro user gets `60/min`**: `config/settings/base.py:97`, `apps/subscriptions/middleware.py:23-31`, `apps/common/throttling.py:36-40`. Fix direction: resolve the plan slug lazily *inside* `PlanScopedUserThrottle` (after DRF authenticates `request.user`!)—or read it from JWT claims / cached DB lookup. Test: enable `PlanScopedUserThrottle` in a test override, issue 65 requests as a Pro JWT user, and assert they are not throttled with `429`.
-3. **Session stays `is_active: true` after refresh + logout**: `apps/authentication/views.py:97-102` and `apps/authentication/services.py:156-165`. Fix direction: override `RefreshView.post` to extract the old and new `jti`, update `UserSession.refresh_jti` atomically (and optionally wrap in `success()` if desired). Test: login → refresh → logout with new refresh → assert `UserSession.objects.get(user=user).is_active is False`.
+You have mastered this codebase when you can:
+- Explain all 7 apps under `apps/` and draw how `View -> Serializer -> Service -> Selector -> Model` connects them.
+- Name every database model and its key constraint (`email` unique, `uniq_active_subscription_per_user`, `uniq_quota_per_period`, `key_hash` unique, `uniq_daily_usage_per_user_per_day`).
+- Trace both auth schemes (`Authorization: Bearer <jwt>` and `X-API-Key: sk_live_...`) and explain why tokens/keys are SHA-256 hashed while passwords use Argon2.
+- Explain why middleware ordering affects `SubscriptionContextMiddleware` and `RequestAnalyticsMiddleware`.
+- Describe all 5 CI jobs in `.github/workflows/ci.yml` and list what is *not* tested yet.
+
+### Production readiness checklist (from `README.md` + our audit)
+
+- [ ] Strong unique `DJANGO_SECRET_KEY`, `DJANGO_DEBUG=False`, proper `DJANGO_ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS`.
+- [ ] Real SMTP credentials + TLS (`EMAIL_USE_TLS=True`) and `SENTRY_DSN` configured.
+- [ ] Terminate TLS upstream (or add port 443 to Nginx) so `X-Forwarded-Proto: https` prevents redirect loops.
+- [ ] Share `/app/staticfiles/` (and `/app/media/`) volume between `web` and `nginx` — or route `/static/` to WhiteNoise.
+- [ ] Create `django-celery-beat` **Periodic tasks** in `/admin/` for `subscriptions.expire_due_subscriptions` and `analytics.rollup_daily_usage`.
+- [ ] Add a `RequestLog` retention purge Celery task so the hot table doesn't grow forever.
+- [ ] Set up PostgreSQL backups and point-in-time recovery (PITR), and monitor `/health/`.
+
+### Grounded next explorations (great first PRs if you fork this repo!)
+
+1. Fix `response_ms = 0` by timing inside `RequestAnalyticsMiddleware`.
+2. Add tests for the untested endpoints listed in Lesson 7.3 (`/users/me/` PATCH, `change-password`, `resend-verification`, `sessions`, `cancel`, `rollup_daily_usage`, `monthly_chart`).
+3. Fix `RefreshView` to update `UserSession.refresh_jti`, and make `revoke_session()` blacklist the token too.
+4. Move `send_verification_email.delay` into `transaction.on_commit(...)`.
+5. Restrict `apps/api_keys/views.py` `authentication_classes = [JWTAuthentication]` (to match its docstring).
+6. Resolve the user's plan inside `PlanScopedUserThrottle` (and read `Plan.rate_limit_per_minute` dynamically if desired!).
+7. Add a `mypy` job to `.github/workflows/ci.yml` and a real payment webhook (e.g., Stripe) driving `subscribe()`/`cancel()`.
 
 ## Line by line
 
-<!-- section-note: capstone lesson synthesizes previously inspected code across Parts 2-7; see Appendix B for the full line-level request traces -->
+<!-- section-note: omitted Line by line because this capstone lesson synthesizes the whole system and introduces no new repository code excerpt -->
 
-Rather than re-quoting code you already inspected line by line in Parts 2–7, keep these three anchor files open side by side as you review your capstone answers:
-
-- `config/settings/base.py:83-98` — the middleware onion that explains bugs #1 and #2.
-- `apps/authentication/views.py:64-103` & `apps/authentication/services.py:143-176` — the session lifecycle behind bug #3.
-- `tests/test_dashboard.py:64-127` — an example of a strong test that asserts *scope* (seeing another user's rows) rather than just `status_code == 200`.
+Every source file in the repository has already been walked through in Parts 2–7. Use [Repository Map](../appendices/repository-map.md) whenever you want to jump straight to any file or line range.
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| Overwhelmed trying to fix all gaps at once | Real codebases always have backlog items. | Work in one tiny branch/PR per fix, starting with a failing test first! |
-| Wanting to re-verify your guide after modifying code later | Source excerpts must match line numbers exactly. | Run `python self-learning-guide/tools/check_guide.py --project .` from the repo root. |
+|---|---|---|
+| Stuck on Challenge 1 (where `APIKeyAuthentication` runs) | It's easy to confuse Django middleware with DRF auth. | Remember DRF runs `APIKeyAuthentication.authenticate()` **inside** `APIView.dispatch()`, *after* all 4 custom middlewares' entry code! Check [End-to-End Walkthrough](../appendices/end-to-end-walkthrough.md). |
+| Unsure how to fix Challenge 2 | You tried changing `RequestIDMiddleware` by mistake. | Leave `RequestIDMiddleware` alone; record `start = time.monotonic()` inside `RequestAnalyticsMiddleware.__call__` before `self.get_response(request)` and compute elapsed ms right after. |
+| Want to run experiments without harming the repo | Editing files directly leaves your repo dirty. | Copy the repository to a separate practice folder (e.g., `saas-backend-api-practice/`) before implementing PR ideas above. |
 
 ## Quiz
 
-1. Which single architectural fix would let `HasActiveSubscription`, `HasFeature`, and `PlanScopedUserThrottle` all work accurately for JWT and API-key callers?
-2. If you want to practice building a real new feature on a fork of this repo, which **safe, small** feature listed in `README.md`'s production checklist could you add using only patterns already in this codebase?
-3. When you run `python self-learning-guide/tools/check_guide.py --project .` after reading, what does it check—and what does it *not* check?
+1. In Challenge 1, which component executes first when `GET /api/v1/users/me/` arrives with `X-API-Key`—`SubscriptionContextMiddleware` or `APIKeyAuthentication`?
+2. What is the single smallest edit to fix `RequestLog.response_ms` always being `0`?
+3. Name two tasks required *after* deploying `docker-compose.prod.yml` before nightly billing expiry and monthly charts will actually populate.
 
 ---
 
-**Previous:** [7.3 · Tests, Factories, and CI Pipeline](03-tests-factories-and-ci.md) · **Next:** [Guide Home](../README.md) (Course Complete!)
+**Previous:** [7.3 · Tests, factories, linting, and CI](03-tests-factories-and-ci.md) · **Appendices:** [Repository Map](../appendices/repository-map.md) · [End-to-End Walkthrough](../appendices/end-to-end-walkthrough.md)
 
 <details><summary>Quiz answers</summary>
 
-1. Resolving the active subscription *after* DRF authentication runs (e.g., via a shared helper cached on `request`, called lazily inside permissions/throttles rather than in Django middleware before DRF authenticates).
-2. A Celery purge task for `RequestLog` retention (e.g., `analytics.purge_old_request_logs(days=90)`), mirroring `apps/analytics/tasks.py` and `apps/analytics/selectors.py`—plus a unit test proving rows older than `N` days are deleted while newer rows and `DailyUsage` stay intact!
-3. `check_guide.py` checks that `<!-- source: ... -->` excerpts match exact host repository lines, relative links resolve, and lesson headings exist. It does **not** prove the prose explanations are right or run the Django app/tests.
+1. `SubscriptionContextMiddleware` executes first (on the way into the view, before DRF calls `APIKeyAuthentication.authenticate()` inside `APIView.dispatch()`).
+2. Measure `start = time.monotonic()` inside `RequestAnalyticsMiddleware.__call__()` before calling `self.get_response(request)` and compute `int((time.monotonic() - start) * 1000)` right afterward (rather than reading `request._duration_ms` that `RequestLoggingMiddleware` sets later).
+3. In Django Admin (`/admin/` -> **Periodic tasks**), schedule both `subscriptions.expire_due_subscriptions` and `analytics.rollup_daily_usage` so Celery Beat triggers them nightly.
 
 </details>

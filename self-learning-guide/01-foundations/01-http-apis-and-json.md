@@ -1,106 +1,102 @@
-# 1.1 · HTTP APIs, Status Codes, and JSON
+# 1.1 · HTTP APIs and JSON
 
-**Time:** 20 min · **Before this:** [Part 1 Index](README.md) · **Part:** [Part 1](README.md)
+**Time:** 20 minutes · **Before this:** [Part 0 Index](../00-start-here/README.md) · **Part:** [Part 1](README.md)
 
 **You will learn:**
-- What an **HTTP API** and an **endpoint** are
-- How **HTTP methods**, **headers**, **status codes**, and **JSON** carry data in this repository
-- The difference between **authentication** and **authorization**
-- How this repo wraps success and error responses in consistent **envelopes**
+- What an HTTP request and response actually contain.
+- What `GET`, `POST`, `PATCH`, headers, and status codes mean in this API.
+- Why this project versions URLs under `/api/v1/` and wraps payloads in JSON envelopes.
 
 ## Read
 
-Imagine a restaurant with no menu photos—just a printed order slip. A waiter walks your slip (the **request**) to the kitchen (the **server**). The kitchen sends back a plate plus a short status note (the **response**).
+Think of an **HTTP API** like ordering food through a drive-thru speaker instead of walking into the kitchen:
+- You (the **client**: a web browser, mobile app, `curl`, or pytest `APIClient`) send a structured **request**.
+- The server (this Django backend) prepares the result and sends back a structured **response**.
+- Both sides speak **JSON** (text that looks almost identical to Python `dict` and `list` literals).
 
-An **API (Application Programming Interface)** works the same way for software: instead of HTML web pages meant for human eyes, this server exchanges structured plain text called **JSON** (JavaScript Object Notation), which looks almost identical to Python `dict`s and `list`s (with `true`/`false`/`null` instead of `True`/`False`/`None`).
+Where the analogy stops: an HTTP server is **stateless** by default. It does not automatically remember who spoke at the window two seconds ago, so every protected request must present proof of identity (a JWT token or API key) in a **header**.
 
-**Where the analogy stops being true:** A waiter remembers your face, whereas HTTP is *stateless*—each request must carry its own proof of identity (a header) every single time.
+### Anatomy of a request
 
-### Parts of an HTTP request in this repo
+```text
+POST /api/v1/api-keys/ HTTP/1.1          <-- Method + Path
+Host: localhost:8001                     <-- Header
+Authorization: Bearer <access_token>     <-- Header (proof of identity)
+Content-Type: application/json           <-- Header (body format)
 
-1. **HTTP method** (verb):
-   - `GET` — read data (`GET /api/v1/users/me/`)
-   - `POST` — create something or trigger an action (`POST /api/v1/auth/login/`)
-   - `PATCH` — update part of an existing record (`PATCH /api/v1/users/me/`)
-2. **URL path**: `method + path` together form an **endpoint** (for example, `POST /api/v1/api-keys/`).
-3. **HTTP headers** (`Name: Value` metadata lines):
-   - `Authorization: Bearer <access-token>` — proves identity with a JWT
-   - `X-API-Key: sk_live_<your-key>` — proves identity with an API key
-   - `X-Request-ID: <id>` — returned on responses so logs can be matched to a request
-4. **Body** (optional JSON sent on `POST` or `PATCH`).
+{"name": "ci-bot"}                       <-- JSON Body
+```
 
-### Authentication vs authorization
+### HTTP methods used in this repo
 
-- **Authentication**: *"Who are you?"* (checked via JWT or API key; failing usually gives `401`).
-- **Authorization (permissions)**: *"Are you allowed to do this?"* (for example, is your role `staff` or `admin`?; failing usually gives `403`).
+| Method | Meaning | Example in this repo |
+|---|---|---|
+| `GET` | Read data without changing anything | `GET /api/v1/subscriptions/plans/` |
+| `POST` | Create something or trigger an action | `POST /api/v1/auth/login/`, `POST /api/v1/api-keys/{id}/rotate/` |
+| `PATCH` | Update part of an existing record | `PATCH /api/v1/users/me/` |
 
-### Status codes used in `saas-backend-api`
+### Status codes this API returns
 
-| Code | Meaning | Real example in this repo |
-| --- | --- | --- |
-| `200` | OK | `GET /health/`, `GET /api/v1/users/me/` |
-| `201` | Created | `POST /api/v1/auth/register/`, `POST /api/v1/api-keys/` |
-| `400` | Bad input / validation failed | Weak password or invalid verification token |
-| `401` | Unauthorized (not authenticated) | Missing/invalid API key or unverified email on login |
-| `403` | Forbidden (authenticated, not allowed) | Customer calling `/api/v1/dashboard/system/overview/` or exceeding key limit |
-| `404` | Not found | Unknown plan slug or session ID |
-| `409` | Conflict with current state | Registering with an already-taken email |
-| `429` | Too many requests | Rate limit or monthly request quota exceeded |
-| `500` | Unexpected server error | Unhandled Python exception caught by `custom_exception_handler` |
+| Code | Meaning | When you see it here |
+|---|---|---|
+| `200` | OK | Successful reads, updates, logins, rotations, cancels |
+| `201` | Created | Successful signup (`POST /auth/register/`) and new API key (`POST /api-keys/`) |
+| `400` | Bad Request | Invalid JSON, weak password, invalid/expired verification or reset token |
+| `401` | Unauthorized | Missing/wrong password, unverified email at login, bad/revoked API key, missing JWT |
+| `403` | Forbidden | Valid user, but not allowed (customer hitting `/dashboard/system/...`, or exceeding API key limit) |
+| `404` | Not Found | Missing session, plan, active subscription, or API key |
+| `409` | Conflict | Duplicate email on signup, subscribing to current plan, revoking already-revoked key/session |
+| `429` | Too Many Requests | Rate limit throttle hit, or `QuotaExceeded` error in service layer |
+| `500` | Internal Server Error | Unhandled crash; error handler hides details and returns `internal_error` |
 
-### JSON envelopes and OpenAPI docs
+### Why `/api/v1/`?
 
-Frontends hate guessing whether an endpoint returns `{"detail": "..."}` or `["bad"]`. This repo wraps most success responses in `{"success": true, "message": "...", "data": ...}` (an **envelope**) and wraps DRF errors in `{"error": {"code": "...", "message": "...", "details": {...}}}`.
+**URL path versioning** puts `v1` right in the path (`/api/v1/users/me/`). If a future version changes response fields and would break old mobile apps, a team can add `/api/v2/` while keeping `/api/v1/` running.
 
-It also auto-generates **OpenAPI 3** documentation—a machine-readable catalog of every endpoint—served visually through **Swagger UI** (`/api/docs/`) and **Redoc** (`/api/redoc/`).
+### Envelopes (consistent JSON wrappers)
+
+Instead of returning random shapes, this API uses two predictable JSON wrappers:
+- **Success** (from `apps/common/responses.py`): `{"success": true, "message": "...", "data": {...}}` (note: paginated `GET /api/v1/users/` uses a pagination shape instead!).
+- **Error** (from `apps/common/exception_handler.py`): `{"error": {"code": "...", "message": "...", "details": {...}}}`.
 
 ## Do
 
-1. Read this **illustrative example** of a login request and **predicted** success response (adapted from `apps/authentication/views.py` and `apps/common/responses.py`; not run live):
+No live server is needed. Look at a **real request and response** from this project — creating an API key (matching `tests/test_api_keys.py:13-17` and `apps/api_keys/views.py:42-54`):
 
-```http
-POST /api/v1/auth/login/
-Content-Type: application/json
-
-{"email": "alice@example.com", "password": "<your-password>"}
+<!-- source: tests/test_api_keys.py:13-17 -->
+```python
+    def test_create_returns_plaintext_only_once(self, auth_client, user):
+        resp = auth_client.post("/api/v1/api-keys/", {"name": "ci-bot"}, format="json")
+        assert resp.status_code == 201
+        body = resp.json()["data"]
+        assert body["key"].startswith("sk_live_")
 ```
 
-```json
-{
-  "success": true,
-  "message": "Login successful.",
-  "data": {
-    "refresh": "<jwt-refresh-token>",
-    "access": "<jwt-access-token>",
-    "user": {"id": "<uuid>", "email": "alice@example.com", "role": "customer", "...": "..."}
-  }
-}
-```
-
-2. Now inspect the real helper that builds success envelopes (`apps/common/responses.py`, shown below in **Line by line**) and the real `/health/` view in `config/urls.py`.
-3. On paper, write the HTTP method, status code you expect, and header needed for: (a) checking if the server is alive, (b) updating your first name, (c) a customer trying to call a staff-only dashboard endpoint.
+Then trace this mental exercise using a real endpoint from `apps/users/urls.py`:
+- A logged-in user wants to change their `first_name` to `"Ada"`.
+- Which **method**, **path**, **header**, and **JSON body** should they send?
 
 ## Check
 
-Check your paper answers against these predictions from the source code:
+Look at how that real test maps directly to HTTP + JSON:
+- `auth_client.post(...)` sends `POST /api/v1/api-keys/` with JSON body `{"name": "ci-bot"}`.
+- `resp.status_code == 201` means **Created**.
+- `resp.json()["data"]` turns the JSON response back into a Python dictionary and reads the `"data"` key set by `apps/common/responses.py:success()`.
 
-- (a) `GET /health/` → `200`, no auth header needed (`config/urls.py:19-21`).
-- (b) `PATCH /api/v1/users/me/` → `200`, `Authorization: Bearer <access>` or `X-API-Key: sk_live_<key>` (`apps/users/views.py:32-42`).
-- (c) `GET /api/v1/dashboard/system/overview/` as a `customer` → `403`, auth header required (`apps/dashboard/views.py:124-136`).
+*(Note: `tests/test_api_keys.py` was not run locally here because `pytest` and PostgreSQL are not installed.)*
+
+For the mental exercise:
+- **Method:** `PATCH`
+- **Path:** `/api/v1/users/me/`
+- **Header:** `Authorization: Bearer <access_token>` and `Content-Type: application/json`
+- **Body:** `{"first_name": "Ada"}`
 
 ## Line by line
 
-<!-- source: apps/common/responses.py:1-21 -->
+Let's preview the one tiny function that powers most success responses in this repo (`apps/common/responses.py`). You will revisit it in Part 3.
+
+<!-- source: apps/common/responses.py:10-21 -->
 ```python
-"""Response envelope helpers for consistent success payloads."""
-from __future__ import annotations
-
-from typing import Any
-
-from rest_framework import status as http_status
-from rest_framework.response import Response
-
-
 def success(data: Any = None, message: str = "", status: int = http_status.HTTP_200_OK) -> Response:
     """Wrap a successful response in a consistent envelope.
 
@@ -115,34 +111,32 @@ def success(data: Any = None, message: str = "", status: int = http_status.HTTP_
     return Response(payload, status=status)
 ```
 
-- **Lines 6–7** · Imports DRF's HTTP status constants (`HTTP_200_OK = 200`) and `Response`, which converts a Python `dict` into JSON automatically.
-- **Line 10** · Gives sensible defaults: no body data, no message, status `200`.
-- **Line 16** · Starts every wrapped payload with `"success": True` (becomes JSON `true`).
-- **Lines 17–20** · Adds `"message"` only when non-empty and `"data"` only when `data is not None`—notice it uses `is not None` instead of `if data:` so an empty list `[]` or `0` is still included!
-- **Line 21** · Returns the DRF `Response` object. Note: two endpoints in the repo intentionally or incidentally skip `success()` (`UserListView` returns a paginated object, and `RefreshView` inherits SimpleJWT's raw token response).
+- **Line 10:** Default parameters make the helper flexible: `message` is optional (`""`), `status` defaults to `200`, and `data` defaults to `None`.
+- **Lines 16–20:** Builds a plain Python dictionary `payload`. Notice line 19 checks `if data is not None:` rather than `if data:`! Why? If an endpoint legitimately returns an empty list `[]` or `0`, `if data:` would drop the `"data"` key by mistake, whereas `is not None` preserves it!
+- **Line 21:** Wraps `payload` in DRF's `Response`, which converts Python dicts/lists to JSON text and sets the HTTP status code.
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| Mixing up `401` and `403` | `401` = we do not know who you are (unauthenticated); `403` = we know who you are, and you lack permission. | Ask: "Did the server accept the user's identity?" No → `401`. Yes, but denied → `403`. |
-| Confusing `PATCH` with `POST` | `POST` creates or runs an action; `PATCH` updates selected fields on an existing resource. | Check `apps/users/views.py`: `MeView` uses `get` to read and `patch` to update profile fields. |
-| Expecting `"data"` key when `success(message="Logged out.")` is called | Line 19 omits `"data"` when `data is None`. | Check `apps/common/responses.py:19-20`—only `{"success": true, "message": "Logged out."}` is returned. |
+|---|---|---|
+| `json.decoder.JSONDecodeError` in the PowerShell command | Quotes were stripped or escaped differently by your shell. | In PowerShell, wrap the string in single quotes or run `python` interactively and paste the code. |
+| Confusing `401` and `403` | Both mean "rejected", so beginners mix them up. | **`401` = Who are you?** (missing or invalid credentials). **`403` = I know who you are, and you're not allowed.** |
+| Expecting `"data"` to vanish when `data=[]` | Confusing Python falsiness (`bool([]) == False`) with `None`. | Remember line 19 checks `data is not None`, so empty lists still appear as `"data": []`. |
 
 ## Quiz
 
-1. In `apps/common/responses.py` line 19, what would break if the author had written `if data:` instead of `if data is not None:`?
-2. Which HTTP status code does this API return for an unverified user with the right password vs a verified `customer` calling a staff-only endpoint?
-3. Why is HTTP called "stateless", and how do protected endpoints in this repository solve that?
+1. Why does `PATCH /api/v1/users/me/` require an `Authorization` (or `X-API-Key`) header even if the user logged in 10 seconds ago?
+2. Which HTTP status code does this API return when a Free user already has 1 active API key and tries to create a 2nd one—`401` or `403`? Why?
+3. Why does `success()` use `if data is not None:` instead of `if data:`?
 
 ---
 
-**Previous:** [Part 1 Index](README.md) · **Next:** [1.2 · Django, DRF, and Layered Architecture](02-django-drf-and-layered-architecture.md)
+**Previous:** [Part 1 Index](README.md) · **Next:** [1.2 · Django, DRF, and layered architecture](02-django-drf-and-layers.md)
 
 <details><summary>Quiz answers</summary>
 
-1. Valid empty values like `[]` (no API keys yet) or `{}` or `0` are *falsy* in Python, so `if data:` would silently drop the `"data"` key from the JSON response. `is not None` preserves empty lists and dictionaries.
-2. Unverified user on login gets `401` (`code: "email_not_verified"`—authentication failed). A verified customer calling a staff endpoint gets `403` (authorization failed).
-3. Each HTTP request arrives independently without built-in memory of earlier requests. Clients therefore send an identity proof header on every protected request: either `Authorization: Bearer <JWT>` or `X-API-Key: sk_live_<key>`.
+1. HTTP is stateless: the server does not remember prior requests automatically, so each protected request must include its credential header.
+2. `403 Forbidden`. The server knows who the user is (authentication succeeded), but their plan forbids creating another active key (authorization/policy denied).
+3. An empty list `[]` or empty dict `{}` is falsy in Python, yet it is valid response data (for example, zero API keys or zero chart rows). Checking `is not None` ensures `"data": []` is still sent.
 
 </details>

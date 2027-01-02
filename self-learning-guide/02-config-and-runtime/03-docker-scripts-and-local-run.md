@@ -1,66 +1,94 @@
-# 2.3 · Docker, Requirements, and Startup Scripts
+# 2.3 · Docker, Scripts, Makefile, and Local Run
 
-**Time:** 25 min · **Before this:** [2.2 · Root URLs and OpenAPI Docs](02-root-urls-and-openapi.md) · **Part:** [Part 2](README.md)
+**Time:** 25 minutes · **Before this:** [2.2 · Root URLs and OpenAPI docs](02-root-urls-and-openapi.md) · **Part:** [Part 2](README.md)
 
 **You will learn:**
-- How `requirements/` splits base, development, and production Python packages
-- Why `Dockerfile` uses a **multi-stage Docker build** and a non-root `app` user
-- How `docker-compose.yml` coordinates PostgreSQL, Redis, MailHog, `web`, `worker`, and `beat`
-- What `scripts/entrypoint.sh` and `Makefile` do (and one comment-vs-code gap)
+- How the two-stage `Dockerfile` builds a slim, non-root Python 3.12 image.
+- How `docker-compose.yml` wires `postgres`, `redis`, `mailhog`, `web`, `worker`, and `beat`.
+- What `scripts/entrypoint.sh` runs automatically on container boot.
+- How `requirements/*.txt` and `Makefile` organize dependencies and daily commands.
 
 ## Read
 
-Even if Docker is not installed on your machine yet, reading these files shows exactly what processes make up the running app:
+Think of **Docker Compose** like a shipping crate with six labeled appliances already plugged into a private power strip inside the crate:
+1. **`postgres`** (`postgres:16-alpine`) — the database.
+2. **`redis`** (`redis:7-alpine`) — cache (`db 0`) and Celery broker (`db 1`).
+3. **`mailhog`** (`mailhog/mailhog:latest`) — fake SMTP mailbox for dev; catches emails on port `1025` and shows them in a web UI on port `8025` so you never spam real inboxes.
+4. **`web`** — Django dev server on container port `8001` (mapped to host `${WEB_HOST_PORT:-8001}`).
+5. **`worker`** — `celery -A config worker --loglevel=info`.
+6. **`beat`** — `celery -A config beat ... DatabaseScheduler`.
 
-```text
-docker-compose.yml (local dev)
-  postgres  (port 5432 <- ${POSTGRES_HOST_PORT})
-  redis     (port 6379 <- ${REDIS_HOST_PORT})
-  mailhog   (SMTP 1025 <- ${MAILHOG_SMTP_PORT}, Web UI 8025 <- ${MAILHOG_UI_PORT})
-  web       (port 8001 <- ${WEB_HOST_PORT})  --RUN_MIGRATIONS=true--> entrypoint.sh -> runserver
-  worker    (no port)                         -> celery -A config worker
-  beat      (no port)                         -> celery -A config beat (DatabaseScheduler)
-```
+Where the analogy stops: containers talk to each other over Docker's private DNS using **service names** (`POSTGRES_HOST=postgres`, `REDIS_URL=redis://redis:6379/0`) and **standard internal ports** (`5432`, `6379`). Only your *host laptop* uses `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, and `WEB_HOST_PORT` to avoid clashing with other local projects.
 
-- **Requirements split**: `requirements/base.txt` pins core packages (`Django==5.0.6`, `djangorestframework==3.15.1`, `celery==5.4.0`, `argon2-cffi==23.1.0`, etc.). Both `development.txt` and `production.txt` start with `-r base.txt` so production never ships test/lint tools like `pytest` or `ruff`, and dev never needs `gunicorn` or `sentry-sdk`.
-- **Multi-stage Docker build**: Stage 1 (`builder`) installs C build tools (`build-essential`, `libpq-dev`) to compile packages into `/opt/venv`. Stage 2 (`runtime`) copies *only* `/opt/venv` and the app code into a clean slim image running as an unprivileged user (`app`, UID `1000`)—smaller image, smaller attack surface.
-- **Healthchecks + `depends_on`**: `web` waits until `postgres` passes `pg_isready` and `redis` passes `redis-cli ping` (`service_healthy`).
-- **MailHog**: a fake **SMTP** (email sending protocol) server that traps outgoing dev emails so you can read verification links at `http://localhost:8025/` without spamming real inboxes.
+### Dependency split (`requirements/`)
+
+| File | Includes | Key packages |
+|---|---|---|
+| `base.txt` | Core runtime | `Django==5.0.6`, `djangorestframework==3.15.1`, `djangorestframework-simplejwt==5.3.1`, `django-cors-headers`, `django-environ`, `django-filter`, `drf-spectacular`, `psycopg[binary]`, `redis`, `django-redis`, `celery`, `django-celery-beat`, `django-celery-results`, `Pillow`, `argon2-cffi`, `python-dateutil` |
+| `development.txt` | `-r base.txt` + dev/test tools | `pytest`, `pytest-django`, `pytest-cov`, `factory-boy`, `ipython`, `django-debug-toolbar`, `ruff`, `mypy`, `django-stubs` |
+| `production.txt` | `-r base.txt` + prod tools | `gunicorn==22.0.0`, `sentry-sdk[django]==2.3.1`, `whitenoise==6.6.0` |
+
+Note: `Pillow` is listed in `base.txt` even though no model currently defines an `ImageField` (likely reserved for future avatars), and `django-filter` is configured in `REST_FRAMEWORK` though views are mostly custom `APIView` subclasses.
 
 ## Do
 
-Working directory: **repository root**.
-
-1. Read `requirements/base.txt`, `requirements/development.txt`, and `requirements/production.txt`.
-2. Read the excerpts of `Dockerfile`, `scripts/entrypoint.sh`, and `docker-compose.yml` below.
-3. Read `Makefile` to see the shortcut targets (`make up`, `make migrate`, `make test`, `make lint`).
-
-*(Do **not** run `docker compose up` here unless you have Docker installed and deliberately want to start containers.)*
+1. Read `Dockerfile`, `docker-compose.yml`, `scripts/entrypoint.sh`, and `Makefile` side by side with the excerpts below.
+2. **Do not run** `docker compose up` unless you want Docker to download images and start containers. *(Not run locally in this environment because Docker is not installed here.)*
+3. Here are the exact commands documented in `README.md` and `Makefile` (predicted from repo files, **not executed locally**):
+   - **Docker (recommended):**
+     ```bash
+     cp .env.example .env
+     docker compose up --build
+     ```
+     Then open `http://localhost:8001/api/docs/` and `http://localhost:8025/` (MailHog).
+   - **Common `Makefile` shortcuts:** `make up`, `make down`, `make logs`, `make migrate`, `make seed`, `make test`, `make lint`, `make format`, `make shell`, `make superuser`.
+   - **Local Python (without Docker for Django):** create `.venv` with Python 3.12, install `requirements/development.txt`, start Postgres/Redis/MailHog separately, override `POSTGRES_HOST=localhost`, `REDIS_URL=redis://localhost:6379/0`, `CELERY_BROKER_URL=redis://localhost:6379/1`, `EMAIL_HOST=localhost`, then run `migrate`, `seed_plans`, `runserver`, and Celery worker/beat in separate terminals.
 
 ## Check
 
-You can answer all three:
+When inspecting the files, confirm:
+- Only the `web` service sets `RUN_MIGRATIONS: "true"` in `docker-compose.yml` (preventing `web`, `worker`, and `beat` from racing to run `migrate` simultaneously!).
+- `web` waits for `postgres` and `redis` `condition: service_healthy`, while `worker` and `beat` depend on `web`, `redis`, `postgres`.
+- `Dockerfile` ends with `USER app` (non-root UID 1000) for container security.
 
-1. Which container runs `migrate` and `seed_plans` on startup? (`web`, because only `web` sets `RUN_MIGRATIONS: "true"`—preventing races between `web`, `worker`, and `beat`!)
-2. What does `docker-compose.yml` do with `.:/app`? It mounts your host folder inside the container so code edits reload immediately during dev.
-3. Which `requirements` file gets passed when building the dev image? (`ARG REQUIREMENTS=development`.)
+*(Note: `docker compose up --build` and `Makefile` targets were not run locally.)*
 
 ## Line by line
 
-### Piece 1: `Dockerfile` (two-stage build, non-root user)
+### Piece 1 — `Dockerfile` (multi-stage build)
 
-<!-- source: Dockerfile:18-53 -->
+<!-- source: Dockerfile:1-23 -->
 ```dockerfile
+# syntax=docker/dockerfile:1.6
+# ----------------------------------------------------------------------------
+# Stage 1: builder — installs deps into a virtualenv we can copy out
+# ----------------------------------------------------------------------------
+FROM python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 ARG REQUIREMENTS=development
 COPY requirements/ /app/requirements/
 RUN pip install --upgrade pip && pip install -r /app/requirements/${REQUIREMENTS}.txt
+```
 
-# ----------------------------------------------------------------------------
-# Stage 2: runtime — slim image, non-root user, just the venv + code
-# ----------------------------------------------------------------------------
+- **Lines 5–15:** Stage 1 installs heavy compilers (`build-essential`, `libpq-dev`) only needed to build wheels. `PYTHONUNBUFFERED=1` ensures logs appear immediately in `docker compose logs` instead of sitting in a buffer.
+- **Lines 21–23:** `ARG REQUIREMENTS=development` lets the **same** `Dockerfile` build both dev (`development.txt`) and prod (`production.txt`) images! Copying `requirements/` *before* the rest of the repo lets Docker reuse its cached pip layer when only app code changes.
+
+<!-- source: Dockerfile:28-53 -->
+```dockerfile
 FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -89,13 +117,11 @@ ENTRYPOINT ["/app/scripts/entrypoint.sh"]
 CMD ["python", "manage.py", "runserver", "0.0.0.0:8001"]
 ```
 
-- **Lines 18–23** · Installs packages into `/opt/venv` inside the builder stage so the whole virtual environment copies cleanly in one line (`COPY --from=builder`).
-- **Lines 30–33** · `PYTHONUNBUFFERED=1` ensures logs print immediately instead of sitting in a buffer; `PYTHONDONTWRITEBYTECODE=1` skips writing `.pyc` files inside the container.
-- **Lines 35–41** · Installs only the slim runtime PostgreSQL client libraries (no compilers!) and creates a non-root `app` user.
-- **Line 49** · `USER app` drops root privileges before running the server or Celery workers.
-- **Lines 52–53** · Every container built from this image runs `entrypoint.sh` first, which finishes with `exec "$@"` to hand control to `CMD` (or the override command in `docker-compose.yml`).
+- **Lines 29–43:** Stage 2 drops `build-essential` and copies only the runtime PostgreSQL library (`libpq5`), `pg_isready` (`postgresql-client`), and `/opt/venv`. Smaller image = faster pulls and fewer attack tools inside the container.
+- **Lines 41–49:** Runs as unprivileged user `app` (UID 1000) instead of `root`.
+- **Lines 52–53:** `ENTRYPOINT` always runs `scripts/entrypoint.sh` first, passing `CMD` (or a Compose override like `celery worker`) as `"$@"`.
 
-### Piece 2: `scripts/entrypoint.sh`
+### Piece 2 — `scripts/entrypoint.sh`
 
 <!-- source: scripts/entrypoint.sh:1-24 -->
 ```sh
@@ -125,16 +151,44 @@ fi
 exec "$@"
 ```
 
-- **Line 2 vs lines 5–9** · **Comment-vs-code mismatch:** The comment promises *"Wait for Postgres and Redis"*, yet the script only loops `pg_isready` for Postgres! Redis readiness is handled instead by Compose's healthcheck on `web` (`docker-compose.yml:60-61`).
-- **Line 3** · `set -e` exits immediately if any command (like `migrate`) fails, rather than silently booting a broken server.
-- **Lines 12–17** · Only runs migrations and `seed_plans` when `RUN_MIGRATIONS=true`.
-- **Lines 19–22** · Only runs `collectstatic` when `COLLECT_STATIC=true` (enabled in `docker-compose.prod.yml`).
-- **Line 24** · `exec "$@"` replaces the shell process with Django/Gunicorn/Celery so shutdown signals (`SIGTERM`) reach the app directly.
+- **Line 2 comment note:** Notice the comment says "Wait for Postgres and Redis", though lines 5–9 actually only poll **Postgres** with `pg_isready` (not Redis).
+- **Line 3:** `set -e` stops immediately if migrations or `collectstatic` fail instead of booting a broken server.
+- **Lines 12–17:** Runs `migrate --noinput` and idempotent `seed_plans` only when `RUN_MIGRATIONS="true"`.
+- **Lines 24:** `exec "$@"` replaces the shell process with Django/Gunicorn/Celery as PID 1 so Docker stop signals (`SIGTERM`) reach the app directly.
 
-### Piece 3: `docker-compose.yml` (`web`, `worker`, `beat`)
+### Piece 3 — `.dockerignore` & `docker-compose.yml` (`mailhog`, `web`, `worker`)
 
-<!-- source: docker-compose.yml:47-92 -->
+<!-- source: .dockerignore:1-17 -->
+```text
+.git
+.gitignore
+.env
+.env.local
+__pycache__
+*.pyc
+.pytest_cache
+.coverage
+htmlcov
+.venv
+venv
+.idea
+.vscode
+node_modules
+staticfiles
+media
+README.md
+```
+
+- **Lines 3–4:** Because `Dockerfile:46` runs `COPY --chown=app:app . /app`, `.dockerignore` is what keeps your local `.env` secrets, `.git` history, virtualenvs, and cache files out of the container image!
+
+<!-- source: docker-compose.yml:41-78 -->
 ```yaml
+  mailhog:
+    image: mailhog/mailhog:latest
+    ports:
+      - "${MAILHOG_SMTP_PORT:-1025}:1025"   # SMTP
+      - "${MAILHOG_UI_PORT:-8025}:8025"   # Web UI
+
   web:
     build:
       context: .
@@ -167,47 +221,34 @@ exec "$@"
       - redis
       - postgres
     command: ["celery", "-A", "config", "worker", "--loglevel=info"]
-
-  beat:
-    build:
-      context: .
-      args:
-        REQUIREMENTS: development
-    env_file: .env
-    volumes:
-      - .:/app
-    depends_on:
-      - web
-      - redis
-      - postgres
-    command: ["celery", "-A", "config", "beat", "--loglevel=info", "--scheduler", "django_celery_beat.schedulers:DatabaseScheduler"]
 ```
 
-- **Line 58** · `"${WEB_HOST_PORT:-8001}:8001"` uses host port `8001` by default, or whatever you override in `.env`.
-- **Lines 59–63** · `condition: service_healthy` waits until healthchecks pass (not just container start). Notice `worker` and `beat` use plain `depends_on` without `condition: service_healthy`, relying on `entrypoint.sh` waiting for Postgres (and note: if `web` hasn't finished migrating yet, `beat` querying `django_celery_beat` tables could briefly retry on a cold DB!).
+- **Line 54:** Only `web` runs migrations and `seed_plans` on boot; `worker` and `beat` leave `RUN_MIGRATIONS` unset so three containers don't collide on startup.
+- **Lines 55–56 & 72–73:** Mounting `.:/app` lets code edits on your laptop reload inside the container without rebuilding the image.
+- **Lines 59–63:** `web` waits until both Postgres and Redis pass their `healthcheck` before starting.
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| `port is already allocated` on `5432` or `6379` | Another local Postgres/Redis is bound to that port. | Set `POSTGRES_HOST_PORT=5442` or `REDIS_HOST_PORT=6389` in `.env` (no code changes needed). |
-| `Makefile` commands fail with `make is not recognized` on Windows | Windows does not ship GNU `make` by default. | Run the `docker compose ...` command shown inside `Makefile` directly in PowerShell. |
-| `celery` logs mention missing `django_celery_beat` tables on first boot | `beat` started before `web` finished `migrate`. | Wait for `web` to print migration completion, then restart `beat`. |
+|---|---|---|
+| Port `5432`, `6379`, or `8001` already allocated | Another local service uses that host port. | Set `POSTGRES_HOST_PORT=5442`, `REDIS_HOST_PORT=6389`, or `WEB_HOST_PORT=8011` in `.env` — internal container ports stay unchanged. |
+| Running locally outside Docker fails resolving host `postgres` | `.env` uses Docker service hostnames. | Override `POSTGRES_HOST=localhost`, `REDIS_URL=redis://localhost:6379/0`, `CELERY_BROKER_URL=redis://localhost:6379/1`, and `EMAIL_HOST=localhost` in your shell. |
+| `entrypoint.sh` has `\r: command not found` on Windows | Git checked out shell scripts with CRLF line endings instead of LF. | Convert `scripts/entrypoint.sh` and `scripts/start-prod.sh` to LF line endings in a scratch copy (or configure Git `eol=lf`). |
 
 ## Quiz
 
-1. Why does `Dockerfile` split package installation into a `builder` stage and a `runtime` stage?
-2. Why does `docker-compose.yml` set `RUN_MIGRATIONS: "true"` on `web` only, and not on `worker` or `beat`?
-3. What does `exec "$@"` at the end of `scripts/entrypoint.sh` do, and why is that better than leaving `sh` as the parent process?
+1. Why does `docker-compose.yml` set `RUN_MIGRATIONS: "true"` **only** on `web` and not on `worker` or `beat`?
+2. Why does the `Dockerfile` use two stages (`builder` and `runtime`) instead of one?
+3. What does `exec "$@"` at the end of `scripts/entrypoint.sh` do, and why is it better than running `"$@"` without `exec`?
 
 ---
 
-**Previous:** [2.2 · Root URLs and OpenAPI Docs](02-root-urls-and-openapi.md) · **Next:** [Part 3 · Shared Foundation](../03-shared-foundation/README.md)
+**Previous:** [2.2 · Root URLs and OpenAPI docs](02-root-urls-and-openapi.md) · **Next:** [Part 3 · Shared Foundation (`apps/common/`)](../03-common-building-blocks/README.md)
 
 <details><summary>Quiz answers</summary>
 
-1. Compiling Python packages needs heavy build tools (`build-essential`, `libpq-dev`). Copying just the finished `/opt/venv` into a fresh slim runtime image keeps the final image smaller and avoids shipping compilers in production.
-2. Running `migrate` simultaneously from three containers on cold start can cause race conditions and table-lock errors. Running it only in `web` guarantees a single migrator.
-3. `exec "$@"` replaces the shell process with the actual server/worker command so PID 1 is Django/Gunicorn/Celery and receives stop signals (`SIGTERM`) cleanly when Docker shuts down the container.
+1. If `web`, `worker`, and `beat` all ran `python manage.py migrate` at the exact same moment on cold start, they could collide and corrupt/fail migration locks.
+2. Stage 1 keeps compilers (`build-essential`, `libpq-dev`) out of the final `runtime` image, making the deployed container smaller and lowering its attack surface while keeping the compiled Python virtualenv.
+3. `exec "$@"` replaces the `sh` shell process with the actual command (Django, Gunicorn, or Celery) so it becomes PID 1 and receives `SIGTERM`/shutdown signals cleanly from Docker.
 
 </details>

@@ -1,16 +1,18 @@
-# Part 5 · Subscriptions and API Keys
+# Part 5 · Subscriptions & API Keys (`apps/subscriptions/`, `apps/api_keys/`)
 
-**Time:** about 2 hr 5 min · **Before this:** [Part 4 · Users and Authentication](../04-users-and-auth/README.md)
+**Time:** about 120 minutes · **Before this:** [Part 4 · Users and Authentication](../04-users-and-auth/README.md)
 
-This part shows how the SaaS enforces paid tiers, database-level uniqueness, atomic usage counters, feature flags, and hashed `sk_live_...` API keys—including how API keys plug directly into DRF authentication.
+Here you learn how this SaaS monetizes access and supports programmatic machine-to-machine requests: plans, PostgreSQL partial unique constraints, usage quotas with atomic `F()` increments, plan context middleware, hashed `sk_live_...` API keys, custom DRF authentication, and atomic key rotation.
+
+## Lessons
 
 | # | Lesson | Focus |
-| --- | --- | --- |
-| 5.1 | [Plans, Subscriptions, Quotas, and Seeding](01-plans-subscriptions-and-quotas.md) | `Plan`, `Subscription` partial unique constraint, `UsageQuota`, `seed_plans.py` |
-| 5.2 | [Subscription Services, Middleware, and API](02-subscription-services-middleware-and-api.md) | `subscribe`/`cancel`/`record_request`/`expire_due_subscriptions`, `SubscriptionContextMiddleware`, `HasFeature` |
-| 5.3 | [API Keys Model and DRF Authentication](03-api-keys-model-and-drf-auth.md) | `APIKey`, `sk_live_` prefix + SHA-256, `APIKeyAuthentication`, `schema.py` |
-| 5.4 | [API Key Lifecycle and Endpoints](04-api-key-lifecycle-and-endpoints.md) | `IssuedKey`, plan limits, `select_for_update` rotation, and docstring-vs-code auth note |
+|---|---|---|
+| 5.1 | [Plans, subscriptions, and usage quotas](01-plans-subscriptions-and-quotas.md) | `Plan`, `Subscription` partial unique index, `UsageQuota`, `seed_plans`, and `admin.py` |
+| 5.2 | [Subscription services, middleware, and API](02-subscription-services-middleware-and-api.md) | `subscribe`/`cancel`/`record_request`/`expire_due_subscriptions`, `SubscriptionContextMiddleware` timing quirk, `HasFeature`, and 4 endpoints |
+| 5.3 | [API key model and DRF auth class](03-api-keys-model-and-drf-auth.md) | `APIKey` prefix + SHA-256 hash, `APIKeyAuthentication`, `from None` safety, `request.auth`, and OpenAPI `schema.py` |
+| 5.4 | [API key lifecycle and endpoints](04-api-key-lifecycle-and-endpoints.md) | Plan key caps, plaintext-once serializer, atomic `rotate_api_key` with `select_for_update`, and docstring vs auth note |
 
 ---
 
-Back to [Guide Home](../README.md) · Previous: [Part 4](../04-users-and-auth/README.md) · Next part: [Part 6 · Analytics and Dashboard](../06-analytics-and-dashboard/README.md)
+**Previous part:** [Part 4 · Users and Authentication](../04-users-and-auth/README.md) · **Next part:** [Part 6 · Analytics and Dashboard](../06-analytics-and-dashboard/README.md)

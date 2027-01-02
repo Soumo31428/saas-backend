@@ -1,56 +1,54 @@
 # 6.1 · Request Logging Middleware and Models
 
-**Time:** 25 min · **Before this:** [Part 6 Index](README.md) · **Part:** [Part 6](README.md)
+**Time:** 30 minutes · **Before this:** [Part 5 Index](../05-subscriptions-and-api-keys/README.md) · **Part:** [Part 6](README.md)
 
 **You will learn:**
-- Why `analytics` separates raw append-only **`RequestLog`** rows from pre-aggregated **`DailyUsage`** **rollup** rows
-- How `RequestAnalyticsMiddleware` logs traffic and increments usage quotas *without* ever breaking a successful API response
-- Three real subtleties inside `apps/analytics/middleware.py`
+- The difference between `RequestLog` (append-only raw event table) and `DailyUsage` (pre-aggregated rollup table).
+- How `RequestAnalyticsMiddleware` logs API traffic and records usage quota without ever breaking a response.
+- **Three real-world bugs/nuances** hidden in `apps/analytics/middleware.py`.
 
 ## Read
 
-Think of a cash register at a coffee shop:
-- **`RequestLog`** is the **receipt tape** (append-only: one row per API request, recording user, optional API key, method, path, status code, response time, IP, and user agent). It grows fast, so a real deployment eventually purges old rows.
-- **`DailyUsage`** is the **end-of-day ledger** (one **rollup** row per user per date: `request_count`, `error_count`, `avg_response_ms`). Even after deleting old receipt tapes, monthly charts remain tiny and fast!
+Think of `RequestLog` like a **cash register receipt tape**—one row per API call, growing fast all day ("hot table"). Think of `DailyUsage` like the **nightly closing ledger**—just ONE summary row per user per day (`request_count`, `error_count`, `avg_response_ms`). Even after 10 million requests, `DailyUsage` stays tiny and fast for multi-month charts.
 
-Notice `on_delete=models.SET_NULL` on `RequestLog.user` and `RequestLog.api_key` (deleting a key or user keeps anonymous audit rows intact) vs `on_delete=models.CASCADE` on `DailyUsage.user` (deleting a user deletes their personal rollup rows).
+Where the analogy stops: `RequestLog` has **no automatic retention purge task yet** (mentioned in `README.md` checklist and the model docstring), so in a busy production app it will grow indefinitely until you add a scheduled Celery delete job.
 
-### Three real subtleties in `RequestAnalyticsMiddleware`
+### Three sharp discoveries in `apps/analytics/middleware.py`
 
-1. **`response_ms` is always `0` (`middleware.py:58`)**: As we saw in Lesson 3.3, `RequestAnalyticsMiddleware` sits *inside* `RequestLoggingMiddleware` in `config/settings/base.py:95-96`, so `getattr(request, "_duration_ms", 0)` runs *before* `RequestLoggingMiddleware` writes `_duration_ms`!
-2. **Dead schema-skip check (`middleware.py:32`)**: Checks `if request.path.startswith("/api/v1/") and request.path.endswith(("/schema/", "/docs/", "/redoc/")):`, yet `config/urls.py:38-40` mounts those at `/api/schema/`, `/api/docs/`, and `/api/redoc/` (already skipped by line 28!).
-3. **Silent quota swallowing & `request.auth` check (`middleware.py:50, 68-73`)**:
-   - Calling `record_request(user)` inside a bare `try ... except Exception: pass` ensures analytics never crashes a completed response—and means `QuotaExceeded` raised *after* the view runs does **not** actually block the request! (Contrary to the comment saying enforcement happens up-front via a throttle, the current throttle checks *requests per minute*, not monthly `request_quota`!)
-   - On line 50, `getattr(request, "auth", None)` runs on Django's `HttpRequest` object rather than DRF's wrapped `Request` object—worth checking live once you run the server to verify whether `RequestLog.api_key` is populated on API-key requests!
+1. **`response_ms` is always `0` (middleware return-order bug!):**
+   Recall `config/settings/base.py:94-97`:
+   - `RequestLoggingMiddleware` is **outer**.
+   - `RequestAnalyticsMiddleware` is **inner**.
+   On the way back out of the view, **inner finishes first**:
+   1. `RequestAnalyticsMiddleware._record()` calls `getattr(request, "_duration_ms", 0)` -> `_duration_ms` does **not** exist yet -> returns **`0`**!
+   2. `RequestLoggingMiddleware` runs *next* and sets `request._duration_ms = duration_ms` — too late!
+   So real `RequestLog` rows written by middleware save `response_ms = 0`! *(Tests mask this because `_seed_logs()` in `tests/test_dashboard.py` passes `response_ms=50` directly!)*
+2. **Redundant `/schema/`, `/docs/`, `/redoc/` check (line 32):**
+   Line 28 already returns early if `not request.path.startswith("/api/v1/")`. Since OpenAPI lives at `/api/schema/`, `/api/docs/`, and `/api/redoc/` (not `/api/v1/...`), line 32 never matches in practice!
+3. **`api_key` tracking via `request.auth` (unverified runtime caveat):**
+   Line 50 checks `isinstance(getattr(request, "auth", None), APIKey)`. In DRF, `APIView.dispatch()` wraps Django's `HttpRequest` inside DRF's `Request`. DRF syncs `drf_request.user` back to the underlying `HttpRequest.user`, **whereas** `drf_request.auth` is commonly stored only on the DRF wrapper (`self._auth`)—not on Django's `HttpRequest`! Because DRF isn't installed locally here, we mark whether `request.auth` is present in Django middleware as **Unverified** at runtime (well worth testing with a real API-key request when Docker is running!).
 
 ## Do
 
-1. Read `apps/analytics/models.py` and `apps/analytics/middleware.py` below.
-2. Compare `config/settings/base.py:95-96` with `apps/analytics/middleware.py:58`.
-3. Note which `RequestLog` fields are truncated before insert (`path[:512]`, `user_agent[:512]`) so huge URLs/headers cannot trigger DB string-length crashes.
+1. Open `apps/analytics/models.py` and `apps/analytics/middleware.py`.
+2. Re-check `config/settings/base.py` lines 94–97 side by side with `apps/common/middleware.py:74` and `apps/analytics/middleware.py:56` to verify the `_duration_ms` return-order bug yourself!
 
 ## Check
 
-You can confirm from static inspection:
-- `DailyUsage` has a unique constraint on `("user", "date")` named `uniq_daily_usage_per_user_per_day`.
-- Any authenticated request to `/api/v1/...` (even a dashboard GET itself—as `tests/test_dashboard.py:30` explicitly confirms!) creates a `RequestLog` row.
-- Failed/anonymous requests (like `401` on invalid API key) are skipped on line 36.
+You should see with your own eyes:
+- `config/settings/base.py:95` lists `RequestLoggingMiddleware` *above* line 96 (`RequestAnalyticsMiddleware`).
+- `apps/common/middleware.py:74` sets `request._duration_ms = duration_ms` *after* `self.get_response(request)`.
+- `apps/analytics/middleware.py:58` reads `getattr(request, "_duration_ms", 0)` *after* its own `self.get_response(request)`.
+- Therefore, `RequestAnalyticsMiddleware` always reads `0`!
+
+*(Predicted directly from inspected code — not executed locally without Django/Postgres.)*
 
 ## Line by line
 
-### Piece 1: `apps/analytics/models.py`
+### Piece 1 — `apps/analytics/models.py`
 
-<!-- source: apps/analytics/models.py:1-69 -->
+<!-- source: apps/analytics/models.py:10-69 -->
 ```python
-"""Analytics models: append-only request log + pre-aggregated daily rollup."""
-from __future__ import annotations
-
-from django.conf import settings
-from django.db import models
-
-from apps.common.models import BaseModel
-
-
 class RequestLog(BaseModel):
     """Per-request audit log. Append-only. Hot table — keep narrow.
 
@@ -113,34 +111,14 @@ class DailyUsage(BaseModel):
         indexes = [models.Index(fields=["user", "date"])]
 ```
 
-- **Line 25** · Uses string reference `"api_keys.APIKey"` instead of importing `APIKey` at the top, avoiding circular imports across apps!
-- **Lines 41–45** · Composite indexes on `(user, created_at)` and `(api_key, created_at)` keep per-user recent/range queries fast even as `RequestLog` grows large.
-- **Lines 64–68** · Guarantees exactly one rollup row per `(user, date)` so re-running the nightly rollup updates in place instead of doubling counts.
+- **Lines 17–29:** Uses `on_delete=models.SET_NULL` on `RequestLog` (preserving anonymous/historical traffic stats even if a user or API key is deleted), whereas `DailyUsage` uses `CASCADE` (user-specific rollup rows vanish if the user is deleted).
+- **Lines 42–45:** Composite indexes `(user, created_at)` and `(api_key, created_at)` match the exact `WHERE user = ? AND created_at >= ?` dashboard queries.
+- **Lines 64–67:** `uniq_daily_usage_per_user_per_day` guarantees the nightly rollup job can never create duplicate rows for the same `(user, date)`.
 
-### Piece 2: `apps/analytics/middleware.py`
+### Piece 2 — `apps/analytics/middleware.py`
 
-<!-- source: apps/analytics/middleware.py:1-73 -->
+<!-- source: apps/analytics/middleware.py:21-73 -->
 ```python
-"""Analytics request-recording middleware.
-
-Runs after all auth/permission middleware. Logs API requests to RequestLog
-and increments the user's subscription quota. Failures are swallowed so a
-broken analytics path can never break the API.
-"""
-from __future__ import annotations
-
-import logging
-from collections.abc import Callable
-
-from django.http import HttpRequest, HttpResponse
-
-from apps.common.utils import client_ip
-
-logger = logging.getLogger(__name__)
-
-API_PREFIXES = ("/api/v1/",)
-
-
 class RequestAnalyticsMiddleware:
     def __init__(self, get_response: Callable[[HttpRequest], HttpResponse]) -> None:
         self.get_response = get_response
@@ -196,31 +174,32 @@ class RequestAnalyticsMiddleware:
             pass
 ```
 
-- **Lines 39–42** · Fail-open observability: a bug or DB blip in analytics logs the exception and still returns the user's real API response.
-- **Line 58** · Always `0` in the current `MIDDLEWARE` order!
-- **Lines 68–73** · Note the comment says quota enforcement happens up front—in reality, `PlanScopedUserThrottle` only enforces *requests per minute*, while `record_request` is the only caller checking `plan.request_quota` (and its `QuotaExceeded` is swallowed right here!).
+- **Lines 39–42:** Wraps `_record()` in `try/except Exception` so an analytics DB hiccup can never turn a successful user request into HTTP 500 ("fail open" for observability).
+- **Line 26 vs view queries:** Because `_record()` runs *after* `self.get_response(request)`, a call to `GET /api/v1/dashboard/usage/summary/` queries `RequestLog` **before** that very `GET` request is inserted into `RequestLog`!
+- **Lines 69–73:** Notice `except Exception: pass` silently swallows quota errors (not even logged!). Look also at the comment on lines 63–65 noting why quota enforcement isn't blocked here: the response is already built!
 
 ## If it didn't work
 
 | You see | It means | Fix |
-| --- | --- | --- |
-| `RequestLog` stays empty after hitting `/health/` or `/api/docs/` | Line 28 skips every path outside `/api/v1/`. | Intentional—only versioned API endpoints are logged. |
-| Free user passes `1,000` monthly requests without receiving `429 quota_exceeded` | `record_request` runs inside `RequestAnalyticsMiddleware` *after* the view ran, and lines 70–73 swallow `QuotaExceeded`. | Real architectural finding! Up-front quota enforcement would have to run *before* the view. |
+|---|---|---|
+| Every real request in `analytics_request_log` shows `response_ms = 0` | `RequestAnalyticsMiddleware` reads `request._duration_ms` *before* `RequestLoggingMiddleware` sets it. | Measure `time.monotonic()` inside `RequestAnalyticsMiddleware` itself (or swap order carefully) in your own fork. |
+| Calling `GET /api/v1/dashboard/usage/summary/` shows 10 requests right after seeding 10, not 11 | The middleware writes the `RequestLog` row *after* the view runs. | Refresh once more — the previous call appears on the *next* read! |
+| `api_key_id` is `NULL` on `RequestLog` rows (Unverified locally) | DRF may store `request.auth` only on its wrapper `Request`, not on Django's `HttpRequest`. | Worth testing live once Docker runs; inspect `request.auth` inside `RequestAnalyticsMiddleware._record()`. |
 
 ## Quiz
 
-1. Why does `RequestLog` use `on_delete=models.SET_NULL` for `user` and `api_key`, while `DailyUsage` uses `on_delete=models.CASCADE`?
-2. Why does `RequestLog.response_ms` silently record `0` on real requests?
-3. Does `RequestAnalyticsMiddleware` currently stop a Free user from exceeding their 1,000-request monthly quota?
+1. Why is `response_ms` always saved as `0` by `RequestAnalyticsMiddleware` today?
+2. Why does `RequestLog.user` use `on_delete=models.SET_NULL`, while `DailyUsage.user` uses `on_delete=models.CASCADE`?
+3. If `record_request(user)` raises `QuotaExceeded` inside `RequestAnalyticsMiddleware._record()`, what HTTP status code does the caller actually receive?
 
 ---
 
-**Previous:** [Part 6 Index](README.md) · **Next:** [6.2 · Aggregation Selectors and Rollups](02-aggregation-selectors-and-rollups.md)
+**Previous:** [Part 6 Index](README.md) · **Next:** [6.2 · Aggregation selectors and daily rollups](02-aggregation-selectors-and-rollups.md)
 
 <details><summary>Quiz answers</summary>
 
-1. `RequestLog` is an append-only audit log—keeping rows with `user=None` or `api_key=None` preserves historical traffic audits even after a key or account is deleted. `DailyUsage` holds personal dashboard stats, so cascading deletes them when the user is removed.
-2. Because `RequestLoggingMiddleware` wraps *outside* `RequestAnalyticsMiddleware` in `config/settings/base.py:95-96`, so `RequestAnalyticsMiddleware` reads `getattr(request, "_duration_ms", 0)` before `RequestLoggingMiddleware` sets it.
-3. No. `record_request(user)` is called in middleware *after* the view finishes, and `QuotaExceeded` is swallowed by `except Exception: pass`—while `PlanScopedUserThrottle` only limits requests *per minute*.
+1. In `MIDDLEWARE`, `RequestLoggingMiddleware` wraps `RequestAnalyticsMiddleware`. On the return path after the view finishes, `RequestAnalyticsMiddleware` runs first and calls `getattr(request, "_duration_ms", 0)` before `RequestLoggingMiddleware` has set `request._duration_ms`.
+2. `RequestLog` is an append-only audit/traffic history table, so preserving logs (with `user=None`) keeps system-wide historical traffic counts intact after account deletion. `DailyUsage` is a per-user summary rollup with a non-null `user` FK, so it cascades away with the user.
+3. Whatever status the view originally returned (for example, `200 OK`)! Lines 67–72 catch and silently swallow `Exception`, because the response was already computed.
 
 </details>

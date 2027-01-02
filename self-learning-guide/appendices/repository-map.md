@@ -1,99 +1,119 @@
-# Appendix A · Repository Map
+# Appendix A · Repository Map & Evidence Ledger
 
-This appendix summarizes the verified architecture, component responsibilities, external boundaries, doc-vs-code discrepancies, and evidence status for `saas-backend-api`.
+A single-page architectural cheat sheet covering every app, endpoint, database model, external boundary, verified evidence item, and docs-vs-code difference.
 
-## High-level architecture
+## 1. Apps and responsibilities
+
+| App | Models / tables | Owns URLs? | Core responsibility |
+|---|---|---|---|
+| `apps/common/` | Abstract only (`UUIDModel`, `TimeStampedModel`, `BaseModel`) | No | Shared base models, crypto/IP utils, password validator, `DomainError` + exception handler, `success()`, pagination, RBAC permissions, plan throttle, request-ID + logging middleware |
+| `apps/users/` | `User` (`users_user`) | Yes (`/api/v1/users/`) | Custom email-keyed UUID user, `UserManager`, `UserAdmin`, profile update, password change, staff user list, `signals.py` stub |
+| `apps/authentication/` | `EmailVerificationToken` (`auth_email_verification_token`), `PasswordResetToken` (`auth_password_reset_token`), `UserSession` (`auth_user_session`) | Yes (`/api/v1/auth/`) | Registration, verification, JWT login/refresh/logout, custom JWT claims, password reset, session listing/revocation, Celery email tasks |
+| `apps/subscriptions/` | `Plan` (`subscriptions_plan`), `Subscription` (`subscriptions_subscription`), `UsageQuota` (`subscriptions_usage_quota`) | Yes (`/api/v1/subscriptions/`) | Plans, `seed_plans` command, one-active-per-user constraint, subscribe/upgrade/downgrade/cancel, `F()` quota accounting, expiry sweep, plan context middleware, feature/sub permissions |
+| `apps/api_keys/` | `APIKey` (`api_keys_api_key`) | Yes (`/api/v1/api-keys/`) | Prefixed `sk_live_` keys (SHA-256 hashed), `APIKeyAuthentication` DRF class, OpenAPI scheme extension, plan-capped creation, revoke, atomic rotate |
+| `apps/analytics/` | `RequestLog` (`analytics_request_log`), `DailyUsage` (`analytics_daily_usage`) | No | Post-view logging + quota accounting middleware, aggregation selectors (`_scope`, `usage_summary`, `daily_chart`, `monthly_chart`, `recent_requests`, `rollup_daily_usage`), nightly rollup task |
+| `apps/dashboard/` | None | Yes (`/api/v1/dashboard/`) | Read-only composition layer: 5 user-scoped endpoints + 3 staff-only `/system/` endpoints + OpenAPI response serializers |
+
+## 2. Database tables at a glance (PostgreSQL)
 
 ```text
-HTTP Client (Browser / curl / SDK)
-   |
-   v
-[ Nginx (prod, port 80) ] --> [ Gunicorn (prod) / runserver (dev), port 8001 ]
-                                 |
-                                 v
-                        Django Middleware Stack (outer -> inner)
-                          1. SecurityMiddleware ... XFrameOptionsMiddleware
-                          2. RequestIDMiddleware            (tracing ID + contextvar)
-                          3. RequestLoggingMiddleware       (access log + _duration_ms*)
-                          4. RequestAnalyticsMiddleware     (RequestLog + record_request)
-                          5. SubscriptionContextMiddleware  (sets request.subscription*)
-                                 |
-                                 v
-                        config/urls.py  (/health/, /admin/, /api/schema|docs|redoc/, /api/v1/...)
-                                 |
-                                 v
-                        DRF APIView (JWTAuthentication or APIKeyAuthentication,
-                                     permissions, throttling, serializers)
-                                 |
-                                 v
-                        Service Layer (business logic, @transaction.atomic)
-                         |               |                 |
-                         v               v                 v
-                     Selectors        Models            Celery (.delay)
-                     (ORM reads)   (PostgreSQL 16)    (Redis 7 broker -> worker / beat)
+users_user (UUID PK, unique email, role, is_verified)
+ ├── 1:N  auth_email_verification_token (hashed, 24h TTL, one-shot)
+ ├── 1:N  auth_password_reset_token     (hashed, 1h TTL, one-shot)
+ ├── 1:N  auth_user_session             (refresh_jti, revoked_at)
+ ├── 1:N  api_keys_api_key              (prefix, unique key_hash, revoked_at)
+ ├── 1:N  subscriptions_subscription ── N:1  subscriptions_plan (slug, features JSON)
+ │          └── 1:N  subscriptions_usage_quota (unique subscription+period_start, F() count)
+ ├── 1:N  analytics_request_log         (SET_NULL user/api_key, append-only)
+ └── 1:N  analytics_daily_usage         (unique user+date rollup)
 ```
 
-Asterisks (`*`) mark real ordering subtleties covered in Parts 3, 5, and 6.
+*Partial unique index:* `subscriptions_subscription` allows many `canceled`/`expired` rows per user, but at most one `status='active'` row (`uniq_active_subscription_per_user`).
 
-## Component coverage table
+## 3. Complete URL map
 
-Every non-migration source area is assigned to a specific part and lesson.
+| Prefix / Path | Method(s) | Permission | Handler |
+|---|---|---|---|
+| `/health/` | `GET` | Public | `config.urls.health` |
+| `/admin/` | Various | Django admin | `admin.site.urls` |
+| `/api/schema/`, `/api/docs/`, `/api/redoc/` | `GET` | Public | `drf_spectacular.views.*` |
+| `/api/v1/auth/register/` | `POST` | `AllowAny` | `RegisterView` |
+| `/api/v1/auth/login/` | `POST` | `AllowAny` | `LoginView` |
+| `/api/v1/auth/token/refresh/` | `POST` | `AllowAny` | `RefreshView` |
+| `/api/v1/auth/logout/` | `POST` | `IsAuthenticated` | `LogoutView` |
+| `/api/v1/auth/verify-email/` | `POST` | `AllowAny` | `VerifyEmailView` |
+| `/api/v1/auth/resend-verification/` | `POST` | `AllowAny` | `ResendVerificationView` |
+| `/api/v1/auth/password/reset/` | `POST` | `AllowAny` | `PasswordResetRequestView` |
+| `/api/v1/auth/password/reset/confirm/` | `POST` | `AllowAny` | `PasswordResetConfirmView` |
+| `/api/v1/auth/sessions/` | `GET` | `IsAuthenticated` | `SessionListView` |
+| `/api/v1/auth/sessions/<uuid:session_id>/revoke/` | `POST` | `IsAuthenticated` | `SessionRevokeView` |
+| `/api/v1/users/me/` | `GET`, `PATCH` | `IsAuthenticated` | `MeView` |
+| `/api/v1/users/me/change-password/` | `POST` | `IsAuthenticated` | `ChangePasswordView` |
+| `/api/v1/users/` | `GET` | `IsStaffOrAbove` | `UserListView` |
+| `/api/v1/subscriptions/plans/` | `GET` | Public (`[]`) | `PlanListView` |
+| `/api/v1/subscriptions/me/` | `GET` | `IsAuthenticated` | `MySubscriptionView` |
+| `/api/v1/subscriptions/subscribe/` | `POST` | `IsAuthenticated` | `SubscribeView` |
+| `/api/v1/subscriptions/cancel/` | `POST` | `IsAuthenticated` | `CancelSubscriptionView` |
+| `/api/v1/api-keys/` | `GET`, `POST` | `IsAuthenticated` | `APIKeyListCreateView` |
+| `/api/v1/api-keys/<uuid:key_id>/revoke/` | `POST` | `IsAuthenticated` | `APIKeyRevokeView` |
+| `/api/v1/api-keys/<uuid:key_id>/rotate/` | `POST` | `IsAuthenticated` | `APIKeyRotateView` |
+| `/api/v1/dashboard/overview/` | `GET` | `IsAuthenticated` | `OverviewView` |
+| `/api/v1/dashboard/usage/summary/` | `GET` | `IsAuthenticated` | `UsageSummaryView` |
+| `/api/v1/dashboard/usage/daily/` | `GET` | `IsAuthenticated` | `DailyUsageChartView` |
+| `/api/v1/dashboard/usage/monthly/` | `GET` | `IsAuthenticated` | `MonthlyUsageChartView` |
+| `/api/v1/dashboard/requests/recent/` | `GET` | `IsAuthenticated` | `RecentRequestsView` |
+| `/api/v1/dashboard/system/overview/` | `GET` | `IsStaffOrAbove` | `SystemOverviewView` |
+| `/api/v1/dashboard/system/usage/daily/` | `GET` | `IsStaffOrAbove` | `SystemDailyChartView` |
+| `/api/v1/dashboard/system/usage/monthly/` | `GET` | `IsStaffOrAbove` | `SystemMonthlyChartView` |
 
-| Component | Key files | Responsibility | Covered in |
-| --- | --- | --- | --- |
-| Root docs & config | `README.md`, `.env.example`, `Makefile`, `pyproject.toml`, `pytest.ini`, `.gitleaks.toml`, `.gitignore`, `.dockerignore` | Project overview, env template, task shortcuts, tool configs, secret-scan allowlist | 0.2, 2.3, 7.3 |
-| Entry points & settings | `manage.py`, `config/__init__.py`, `config/wsgi.py`, `config/asgi.py`, `config/celery.py`, `config/settings/{base,development,production,test}.py` | Bootstrapping Django/Celery and environment-specific settings | 2.1, 7.2, 7.3 |
-| Root routing & OpenAPI | `config/urls.py`, `apps/api_keys/schema.py` | URL dispatch, `/health/`, `/api/v1/` namespaces, Swagger/Redoc schema | 2.2, 5.3 |
-| Containers & scripts | `Dockerfile`, `docker-compose.yml`, `docker-compose.prod.yml`, `scripts/entrypoint.sh`, `scripts/start-prod.sh`, `nginx/nginx.conf`, `requirements/*.txt` | Dependency pinning, dev/prod container topologies, Gunicorn and Nginx setup | 2.3, 7.2 |
-| Shared foundation | `apps/common/{apps,models,utils,validators,exceptions,exception_handler,responses,pagination,permissions,throttling,middleware}.py` | Base models, crypto helpers, password validator, error/success envelopes, pagination, RBAC, throttling, request ID & logging | 3.1, 3.2, 3.3 |
-| Users | `apps/users/{apps,models,managers,signals,selectors,services,serializers,views,urls,admin}.py` | Email-keyed UUID User, role enum, manager, admin, profile & password endpoints | 4.1, 4.2 |
-| Authentication | `apps/authentication/{apps,models,tokens,services,serializers,tasks,views,urls}.py` | Verification/reset tokens, sessions, JWT claims, 10 auth endpoints, email tasks | 4.3, 4.4, 7.1 |
-| Subscriptions | `apps/subscriptions/{apps,models,selectors,services,middleware,permissions,serializers,views,urls,tasks,admin}.py`, `management/commands/seed_plans.py` | Plans, single-active-sub constraint, usage quotas, expiry sweep, feature gates | 5.1, 5.2, 7.1 |
-| API Keys | `apps/api_keys/{apps,models,authentication,schema,services,serializers,views,urls}.py` | Prefixed SHA-256 hashed keys, DRF auth class, create/list/revoke/rotate | 5.3, 5.4 |
-| Analytics | `apps/analytics/{apps,models,middleware,selectors,tasks}.py` | Append-only `RequestLog`, `DailyUsage` rollup, aggregation queries, nightly task | 6.1, 6.2, 7.1 |
-| Dashboard | `apps/dashboard/{apps,serializers,views,urls}.py` | 5 user-scoped and 3 staff-only read endpoints | 6.3 |
-| Email templates | `templates/emails/{base,verification,password_reset}.{html,txt}` | HTML + plaintext email bodies rendered by Celery tasks | 7.1 |
-| Tests & CI | `tests/{conftest,factories,test_common,test_authentication,test_subscriptions,test_api_keys,test_dashboard}.py`, `.github/workflows/ci.yml` | Automated checks: lint, migration check, PostgreSQL pytest suite, gitleaks, Docker build | 7.3 |
+## 4. External boundaries
 
-Intentionally not dissected line by line:
-- `apps/*/migrations/*.py` — auto-generated Django schema files created from `models.py` (their existence and purpose are covered in Lesson 1.2 and Part 4–6; migration integrity is checked in CI).
-- `project_structure.txt` — static directory listing snapshot at repo root; this guide derives paths from live files instead.
-- `docs/screenshots/*.png` — visual screenshots of Swagger UI and Redoc referenced by `README.md`.
-- `.agents/`, `.rederive/`, `skills-lock.json` — assistant tooling metadata, not part of the Django application.
+| External system | Configured in | Failure behavior | Needed for local static reading? |
+|---|---|---|---|
+| PostgreSQL 16 | `config/settings/base.py:121-134` (`POSTGRES_*`) | Required for app startup, migrations, and `pytest` | No |
+| Redis 7 | `REDIS_URL` (DB 0 cache), `CELERY_BROKER_URL` (DB 1 broker) | Cache swallows errors (`IGNORE_EXCEPTIONS = True`); broker required for async `.delay()` | No |
+| SMTP / MailHog | `EMAIL_*` settings | `fail_silently=False`; Celery retries up to 5× with exponential backoff | No |
+| Sentry | `SENTRY_DSN` in `config/settings/production.py` | Only initialized if non-empty | No |
+| Nginx | `nginx/nginx.conf` + `docker-compose.prod.yml` | Proxies port `80` to `web:8001` | No |
 
-## External boundaries
+## 5. Docs vs repository differences
 
-| Dependency | Configured via | Used for | Local run without it? |
-| --- | --- | --- | --- |
-| PostgreSQL 16 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT` | Primary relational database (`psycopg`) and pytest DB | No (required by `base.py` and `test.py`) |
-| Redis 7 | `REDIS_URL`, `CELERY_BROKER_URL` | Cache/throttling bucket backend (`IGNORE_EXCEPTIONS=True`), Celery broker | Tests replace cache with `LocMemCache` and Celery broker with `memory://` |
-| SMTP / MailHog | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_USE_TLS`, `DEFAULT_FROM_EMAIL` | Verification & password-reset emails | Tests use `locmem.EmailBackend` |
-| Sentry | `SENTRY_DSN` | Production error & trace capture (`production.py` only) | Optional; skipped when empty |
+| Claim in docs/comments | Reality in code |
+|---|---|
+| `project_structure.txt` lists `apps/users/permissions.py`, `apps/analytics/services.py`, `static/` | None of those exist; misses `apps/api_keys/schema.py`, `templates/emails/*.txt`, `tests/test_common.py`, `.github/workflows/ci.yml`, `Makefile`, `docs/screenshots/`. |
+| `README.md` links to `LICENSE` | No `LICENSE` file in repository root. |
+| `README.md` API tour lists 5 dashboard routes | `apps/dashboard/urls.py` has 8 routes (adds 3 `/system/` staff endpoints). |
+| `README.md` says dashboard queries hit `DailyUsage` | Only `monthly_chart()` reads `DailyUsage`; the other 3 selectors read `RequestLog`. |
+| `.env.example` defines `CELERY_RESULT_BACKEND=redis://redis:6379/2` | `config/settings/base.py:271` hardcodes `CELERY_RESULT_BACKEND = "django-db"`. |
+| `apps/api_keys/views.py:1` docstring says JWT-only | Views do not override `authentication_classes`, so `APIKeyAuthentication` is accepted too. |
+| `apps/subscriptions/permissions.py:20` says `HasFeature('api_keys')` | Actual factory method is `HasFeature.with_key("api_keys")`. |
+| `scripts/entrypoint.sh:2` says "Wait for Postgres and Redis" | Only polls Postgres (`pg_isready`). |
 
-## Docs-vs-code mismatches and subtle behaviors found
+## 6. Concept → How this repo implements it
 
-All items below were verified directly against inspected source files and are explained calmly in the relevant lessons:
+| Concept | Usual tutorial pattern | How this repo actually does it | Where to look |
+|---|---|---|---|
+| **Serializers** | `ModelSerializer` calling `.save()` | Four styles, zero `.save()`: read-only `ModelSerializer`, input-only `Serializer`, docs-only `Serializer`, subclassed JWT serializer | Lesson [4.2](../04-users-and-auth/02-user-selectors-services-and-endpoints.md), `apps/*/serializers.py`, `apps/authentication/tokens.py` |
+| **Views** | DRF `ViewSet` + router | Plain `APIView` subclasses returning `success(...)` (except paginated `UserListView` and SimpleJWT `RefreshView`) | `apps/*/views.py` |
+| **Services vs Selectors** | Business logic inside views or models | Writes + `@transaction.atomic` live in `services.py`; complex reads live in `selectors.py` (tiny reads stay in views) | `apps/*/services.py`, `apps/*/selectors.py` |
+| **Settings** | One `settings.py` file | Split into `base.py`, `development.py`, `production.py`, `test.py`; env vars read at import time | Lesson [2.1](../02-config-and-runtime/01-entrypoints-and-settings-split.md), `config/settings/*.py` |
+| **Authentication** | Session cookies or JWT only | `JWTAuthentication` then `APIKeyAuthentication` (returns `(user, api_key)` or `None` to fall through) | Lesson [5.3](../05-subscriptions-and-api-keys/03-api-keys-model-and-drf-auth.md), `apps/api_keys/authentication.py` |
+| **Permissions** | Checking `is_staff` / inline `if` checks | `IsStaffOrAbove` checks custom `user.role`; `HasFeature.with_key()` builds a class dynamically; views filter ownership in queries | Lesson [3.3](../03-common-building-blocks/03-permissions-throttling-and-middleware.md), [5.2](../05-subscriptions-and-api-keys/02-subscription-services-middleware-and-api.md) |
+| **Throttling** | One global `user` rate | `PlanScopedUserThrottle` picks `plan_free`/`plan_pro`/`plan_enterprise` (falls back to `free` on JWT/API-key due to lazy auth!) | Lesson [3.3](../03-common-building-blocks/03-permissions-throttling-and-middleware.md), `apps/common/throttling.py` |
+| **Exceptions** | Ad-hoc `Response({"detail": ...})` | `DomainError` subclasses + single `custom_exception_handler` envelope (unmatched URL 404s bypass DRF) | Lesson [3.2](../03-common-building-blocks/02-exceptions-responses-and-pagination.md), `apps/common/exceptions.py` |
+| **Middleware** | Simple pre-processing hooks | 4 nested custom classes; `contextvars` carries `request_id`; reverse return order causes `response_ms=0` bug | Lesson [3.3](../03-common-building-blocks/03-permissions-throttling-and-middleware.md), [6.1](../06-analytics-and-dashboard/01-request-logging-middleware-and-models.md) |
+| **Quotas & concurrency** | `obj.count += 1; obj.save()` | PostgreSQL partial unique constraint + `select_for_update()` (key rotate) + `F("requests_used") + 1` atomic increment | Lesson [5.1](../05-subscriptions-and-api-keys/01-plans-subscriptions-and-quotas.md), [5.2](../05-subscriptions-and-api-keys/02-subscription-services-middleware-and-api.md), [5.4](../05-subscriptions-and-api-keys/04-api-key-lifecycle-and-endpoints.md) |
+| **Celery tasks** | Static `CELERY_BEAT_SCHEDULE` | JSON-only args (`str(user.id)`, `target_date_iso`), 5× exponential email retry, `django-celery-beat` scheduled manually in `/admin/` | Lesson [7.1](../07-async-ops-testing-and-capstone/01-celery-tasks-and-email-templates.md), `apps/*/tasks.py` |
+| **Tests** | `TestCase` on SQLite | `pytest` on real PostgreSQL 16 + `autouse` `seed_plans` + `factory-boy` (`APIKeyFactory._plaintext`) | Lesson [7.3](../07-async-ops-testing-and-capstone/03-tests-factories-and-ci.md), `tests/*.py` |
 
-1. **`CELERY_RESULT_BACKEND` env var ignored** (`README.md`, `.env.example` vs `config/settings/base.py:271`): Docs describe a Redis result backend URL, but code hardcodes `CELERY_RESULT_BACKEND = "django-db"` (overridden to `"cache+memory://"` in `test.py`).
-2. **Missing `LICENSE` file** (`README.md:5`): The MIT badge links to `LICENSE`, which does not exist at the repository root.
-3. **`scripts/entrypoint.sh` waits only for Postgres** (`scripts/entrypoint.sh:2-9`): Comment says "Wait for Postgres and Redis", but only `pg_isready` is executed.
-4. **Middleware ordering makes `RequestLog.response_ms` always `0`** (`config/settings/base.py:95-96`, `apps/common/middleware.py:74`, `apps/analytics/middleware.py:58`): `RequestAnalyticsMiddleware` wraps inside `RequestLoggingMiddleware`, so its post-view code runs before `_duration_ms` is assigned.
-5. **Dead schema-skip check in analytics middleware** (`apps/analytics/middleware.py:28-33`): Checks `/api/v1/` paths ending in `/schema/`, `/docs/`, or `/redoc/`, which are actually mounted at `/api/schema/`, `/api/docs/`, and `/api/redoc/`.
-6. **`SubscriptionContextMiddleware` runs before DRF auth** (`config/settings/base.py:97`, `apps/subscriptions/middleware.py:23-31`, `apps/common/throttling.py:36-40`): Stateless JWT and API-key requests are still `AnonymousUser` during middleware, so `request.subscription` stays `None` and `request.subscription_plan_slug` stays `"free"` for throttling and `HasActiveSubscription`/`HasFeature`.
-7. **Dashboard rollup claim vs code** (`README.md` vs `apps/analytics/selectors.py:29-98`): README says dashboard queries hit the rollup rather than raw logs; in code, only `monthly_chart` reads `DailyUsage`, while `usage_summary`, `daily_chart`, and `recent_requests` read `RequestLog`. Also, `README.md` omits the three staff-only `/dashboard/system/...` endpoints.
-8. **API-key views docstring vs inherited auth** (`apps/api_keys/views.py:1`): Comment says JWT-only ("not API-key authenticated"), yet none of the views override `authentication_classes`, so they inherit `APIKeyAuthentication` too.
-9. **Session lifecycle gaps** (`apps/authentication/views.py`, `apps/authentication/services.py`): `SessionListView` docstring says "active sessions" but returns all sessions (active and revoked); `SessionRevokeView` does not blacklist the refresh token; `RefreshView` rotates tokens without updating `UserSession.refresh_jti` and bypasses the `success()` envelope; `logout()` does not verify the refresh token belongs to `request.user`; `register_user()` enqueues Celery email inside `@transaction.atomic` without `transaction.on_commit()`.
-10. **Quota check-then-increment and leap-day edge case** (`apps/subscriptions/services.py:102,124-133`): `F()` prevents lost increments, though concurrent requests right at the limit can both pass the `>= limit` check before updating. Also `start.replace(year=start.year + 50)` raises `ValueError` on Feb 29.
-11. **Production static files & TLS** (`docker-compose.prod.yml`, `nginx/nginx.conf:19-22`, `config/settings/production.py:14-25`): `nginx.conf` references `/app/staticfiles/` without a shared volume in `docker-compose.prod.yml`, while `production.py` enables `WhiteNoiseMiddleware`; `SECURE_SSL_REDIRECT = True` requires an upstream TLS terminator sending `X-Forwarded-Proto: https`.
-12. **Test naming and gaps** (`tests/test_common.py:31-41`, `config/settings/test.py:55`): `test_404_envelope` actually receives `401` on an unauthenticated `GET` to a `POST`-only endpoint; throttling is disabled in tests; nightly tasks, `rollup_daily_usage`, `MeView`, `ChangePasswordView`, `UserListView`, `RefreshView`, `ResendVerificationView`, `SessionListView`, `SessionRevokeView`, and `APIKeyRevokeView` have no direct tests.
+## 7. Synthesized evidence ledger
 
-## Evidence status summary
-
-| Category | Status | Notes |
-| --- | --- | --- |
-| Source files, paths, line ranges | **Verified** | All files listed in the coverage table above were read directly from disk. |
-| Local Python runtime | **Verified** | `python --version` returned `Python 3.12.10`. |
-| Docker & project packages | **Not verified** | `docker` is not installed; Django/DRF/pytest/Celery are not installed globally. |
-| Runtime HTTP responses & pytest output | **Predicted (not run)** | Derived from reading source code and test assertions; no server or test run occurred in this session. |
-
-Back to [Guide Home](../README.md).
+| ID | Claim | Evidence (`path:lines`) | Status | Lesson |
+|---|---|---|---|---|
+| E1 | Entrypoints & settings split | `manage.py:1-21`, `config/wsgi.py:1-10`, `config/asgi.py:1-10`, `config/celery.py:1-23`, `config/settings/base.py:1-348` | verified (static) | 2.1 |
+| E2 | Middleware order causes `response_ms=0` | `config/settings/base.py:94-97`, `apps/common/middleware.py:74`, `apps/analytics/middleware.py:58` | verified (static) | 6.1 |
+| E3 | `SubscriptionContextMiddleware` runs before DRF auth | `config/settings/base.py:90,97`, `apps/subscriptions/middleware.py:24-31`, `apps/common/throttling.py:36-40` | verified (static) | 3.3, 5.2 |
+| E4 | Partial unique constraint on active subscriptions | `apps/subscriptions/models.py:83-87`, `apps/subscriptions/migrations/0002_initial.py:36-39` | verified (static) | 5.1 |
+| E5 | `request.auth` carries `APIKey` into Django middleware | `apps/api_keys/authentication.py:49`, `apps/analytics/middleware.py:50` | unverified (runtime not executed) | 5.3, 6.1 |
+| E6 | Test suite passes on PostgreSQL 16 | `tests/*.py` (49 tests counted), `.github/workflows/ci.yml:47-77` | partially verified (read; `pytest`/Postgres unavailable locally) | 7.3 |
+| E7 | Production TLS redirect & static volume caveats | `config/settings/production.py:14-15`, `nginx/nginx.conf:5-26`, `docker-compose.prod.yml:17-74` | verified (static) | 7.2 |
